@@ -31,9 +31,10 @@ def parse_csv(out):
 
 
 def main():
-    print("Building Phalanx (C/Clang --opt:speed)...")
+    print("Building Phalanx (C/Clang --opt:speed -d:useLibc)...")
     phalanx_c = os.path.join(BUILD, "phalanx_c")
-    run_cmd([NIMONY, "c", "--cc:clang", "--linker:clang", "--opt:speed", "-d:release",
+    run_cmd([NIMONY, "c", "--cc:clang", "--linker:clang", "--opt:speed",
+             "-d:release", "-d:useLibc",
              "--nimcache:" + os.path.join(BUILD, "nc_c"),
              "-o:" + phalanx_c, "benchmarks/phalanx_bench.nim"])
 

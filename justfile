@@ -3,8 +3,8 @@
 nimony := env_var_or_default("NIMONY", "/Users/s/.gemini/antigravity/brain/f5b5c817-3826-4a3f-b89b-450cd0553f8f/scratch/refs/nimony/bin/nimony")
 
 # Run every gate: staticContracts, unit/sim/system tests (C + Native + WASM),
-# negative contract checks, Lean 4 proofs, 100% coverage, and repo ratchets.
-check: test-c test-native wasm neg-contracts proofs cov ratchets
+# negative contract checks, Lean 4 proofs, TLC model checking, 100% coverage, and repo ratchets.
+check: test-c test-native wasm neg-contracts proofs tla cov ratchets
 
 # Compile-check all core modules with staticContracts + externalProofs
 typecheck:
@@ -39,6 +39,10 @@ neg-contracts:
 proofs:
 	lean proofs/lean/PhalanxProofs.lean
 	@echo "[proofs] Lean 4 theorems verified (0 sorry, 0 errors)"
+
+# TLC model-checking gate (clean + InjectBug break-the-fix counterexamples)
+tla:
+	python3 scripts/run_tla.py
 
 # LLVM source-based line/function coverage gate
 cov:

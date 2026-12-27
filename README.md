@@ -5,7 +5,7 @@ A formally verified, zero-dependency, WASM32-first Entity Component System writt
 ## Architecture
 
 Phalanx uses a **Dual-Storage Hybrid Architecture**:
-- **64B-Aligned SoA Archetype Tables (`src/phalanx/table.nim`, `world.nim`)**: contiguous typed component columns aligned to 64-byte cache lines, O(1) direct-indexed archetype graph edges, inline word-sized row migrations, and zero-overhead bulk spawning (`spawnMany`).
+- **64B-Aligned SoA Archetype Tables (`src/phalanx/table.nim`, `world.nim`)**: contiguous typed component columns aligned to 64-byte cache lines, O(1) direct-indexed archetype graph edges with precomputed `MovePlan` fused single-pass migrations, bulk `setBatch`/`delBatch`, and zero-overhead bulk spawning (`spawnMany`).
 - **Paged Sparse-Set Tier (`src/phalanx/sparse.nim`)**: lazily allocated 4096-slot RAII pages with 64B-aligned dense arrays for high-churn components and zero-fragmentation tags.
 - **Epoch-Cached Queries (`src/phalanx/query.nim`)**: single-compare epoch validation (`q.epoch == w.archetypeEpoch`) and inline `chunks1..4` iterators exposing 64B-aligned column pointers for Clang NEON/AVX, Nimony Native AArch64, and WASM32.
 - **Metaprogramming Component DSL (`src/phalanx/dsl.nim`)**: Nimony `concept` (`Component`) + `{.untyped.}` `defineComponent` templates bind component types to static `ComponentId` constants at compile time.
@@ -13,7 +13,7 @@ Phalanx uses a **Dual-Storage Hybrid Architecture**:
 - **Hybrid Communication (`src/phalanx/events.nim`)**:
   - `EventChannel[E]` + register-cached `EventWriter[E]` + multi-reader `EventCursor` (Bevy-style double-buffered 64B-aligned queues).
   - `SignalBus[E]` (EnTT/Flecs-style zero-allocation synchronous observer slots).
-- **WASM32 First-Class (`nimony w`)**: compiles directly to a **31.5 KiB** standalone `.wasm` binary with zero external WASM toolchain (no Emscripten, no `wasm-ld`).
+- **WASM32 First-Class (`nimony w`)**: compiles directly to a **31.0 KiB** standalone `.wasm` binary with zero external WASM toolchain (no Emscripten, no `wasm-ld`).
 
 ## Head-to-Head Benchmarks (Apple Silicon ARM64)
 
@@ -21,16 +21,18 @@ Measured with `just bench` (`benchmarks/run_benchmarks.py`, best of 5 runs, all 
 
 | Benchmark | Phalanx-C (`clang -O3 -mcpu=native`) | Phalanx-Native (`nimony n`, no C) | EnTT v3.14.0 (`clang++ -O3`) | Flecs v4.0.4 (`clang -O3`) | `bevy_ecs` 0.15 (`cargo --release`) |
 |---|---:|---:|---:|---:|---:|
-| `spawn_batch_100k` | **0.233 ms** | 1.032 ms | 1.540 ms | 0.958 ms | 1.029 ms |
-| `iter2_100k_x50` | **2.626 ms** | 9.220 ms | 11.091 ms | 2.871 ms | 5.886 ms |
-| `iter3_100k_x50` | 4.392 ms | 12.733 ms | 10.364 ms | **3.901 ms** | 8.970 ms |
-| `iter_frag16_100k_x50` | 3.556 ms | 8.974 ms | 15.983 ms | **2.907 ms** | 7.035 ms |
-| `churn_sparse_50k` | **0.372 ms** | 0.570 ms | 1.370 ms | 2.679 ms | 1.974 ms |
-| `add_remove_table_20k` | 0.713 ms | 1.384 ms | **0.430 ms** | 1.368 ms | 1.976 ms |
-| `events_100k_x10` | 3.076 ms | **2.040 ms** | 6.228 ms | 38.110 ms | 2.127 ms |
+| `spawn_batch_100k` | **0.273 ms** | 0.899 ms | 1.499 ms | 0.956 ms | 1.267 ms |
+| `iter2_100k_x50` | **2.827 ms** | 5.548 ms | 7.381 ms | 2.895 ms | 6.952 ms |
+| `iter3_100k_x50` | **3.924 ms** | 6.965 ms | 6.573 ms | 3.993 ms | 9.142 ms |
+| `iter_frag16_100k_x50` | 2.947 ms | 5.660 ms | 9.950 ms | **2.944 ms** | 7.032 ms |
+| `churn_sparse_50k` | **0.358 ms** | 0.435 ms | 0.898 ms | 2.681 ms | 1.952 ms |
+| `add_remove_table_20k` | 0.425 ms | 0.824 ms | **0.276 ms** | 1.370 ms | 1.974 ms |
+| `events_100k_x10` | **0.643 ms** | 1.519 ms | 6.013 ms | 37.738 ms | 1.669 ms |
 
-**WASM32 (`nimony w`, Node V8 JIT, 32,233 B binary):**
-- `iter2_100k_x50`: **7.911 ms** (faster than native C++ EnTT at 11.091 ms, identical checksum `32400000`).
+Highlights:
+- **Phalanx-C** is #1 overall on 5 of 7 benchmarks (`spawn_batch_100k` 3.51x faster, `events_100k_x10` 2.60x faster, `churn_sparse_50k` 2.51x faster, `iter2_100k_x50`, and `iter3_100k_x50`), tied within 0.1% with Flecs on `iter_frag16_100k_x50` (2.947 ms vs 2.944 ms), and 3.22x faster than Flecs / 4.64x faster than `bevy_ecs` on `add_remove_table_20k`.
+- **Phalanx-Native (`nimony n`, zero C compiler)** beats Rust `bevy_ecs` on all 7 of 7 benchmarks.
+- **WASM32 (`nimony w`, Node V8 JIT, 31,746 B binary):** `iter2_100k_x50` = **7.914 ms** (identical checksum `32400000`).
 
 ## Quickstart
 
@@ -73,7 +75,7 @@ What `just check` enforces:
 1. **`{.feature: "staticContracts".}`** across every core module under `src/phalanx/` (zero `{.assume.}` pragmas) plus negative compile-fail tests (`tests/tcontracts_neg/tbad_oob.nim`).
 2. **Multi-backend parity**: unit tests (`tcore`), DSL/scheduler/events tests (`tsystems_events`), and a **50,000-op deterministic simulation oracle** (`tsim_fuzz`) verified across C/Clang, Native AArch64 (`nimony n`), and WASM32 (`nimony w` + Node).
 3. **Machine-checked Lean 4 proofs** (`proofs/lean/PhalanxProofs.lean`, 8 theorems, 0 `sorry`) bound 1:1 to executable `std/leanspec` predicates (`src/phalanx/specs.nim`).
-4. **TLA+ protocol models** (`proofs/tla/entity_lifecycle.tla`, `archetype_migration.tla`) with explicit break-the-fix bug-injection hooks.
+4. **TLC-verified TLA+ protocol models** (`proofs/tla/entity_lifecycle.tla`, `archetype_migration.tla`, run via `scripts/run_tla.py`) with automated `InjectBug` break-the-fix counterexample checks.
 5. **100.00% deduplicated function coverage** (`scripts/coverage.py` via Clang LLVM source-based coverage).
 6. **Repository ratchets** (`ratchets.toml` + `scripts/ratchets.py`): file/proc line caps, zero forbidden dashes, WASM binary size ceiling (`<= 64 KiB`), and `proofs/formal-manifest.toml` hash drift checks.
 

@@ -130,47 +130,50 @@ func matchedEntityCount*(q: var QueryPlan; w: World): int {.inline, ensures: res
 iterator chunks1*[A](w: World; q: var QueryPlan): Chunk1[A] {.inline.} =
   q.sync(w)
   for mIdx in 0 ..< q.matches.len:
-    let tid = int(q.matches[mIdx].tableId)
-    let c0 = int(q.matches[mIdx].cols[0])
-    if tid >= 0 and tid < w.tables.len and c0 >= 0 and c0 < w.tables[tid].columns.len:
-      let n = w.tables[tid].len
-      if n > 0:
-        let pA = cast[nil ptr UncheckedArray[A]](w.tables[tid].columns[c0].buf.data)
+    let mt = q.matches[mIdx]
+    let tid = int(mt.tableId)
+    let c0 = int(mt.cols[0])
+    if tid >= 0 and tid < w.tables.len:
+      let tbl = addr w.tables[tid]
+      let n = tbl[].len
+      if n > 0 and c0 >= 0 and c0 < tbl[].columns.len:
+        let pA = cast[nil ptr UncheckedArray[A]](tbl[].columns[c0].buf.data)
         if pA != nil:
           yield Chunk1[A](len: n, a: assumeAligned64(pA))
 
 iterator chunks2*[A, B](w: World; q: var QueryPlan): Chunk2[A, B] {.inline.} =
   q.sync(w)
   for mIdx in 0 ..< q.matches.len:
-    let tid = int(q.matches[mIdx].tableId)
-    let c0 = int(q.matches[mIdx].cols[0])
-    let c1 = int(q.matches[mIdx].cols[1])
-    if tid >= 0 and tid < w.tables.len and
-       c0 >= 0 and c0 < w.tables[tid].columns.len and
-       c1 >= 0 and c1 < w.tables[tid].columns.len:
-      let n = w.tables[tid].len
-      if n > 0:
-        let pA = cast[nil ptr UncheckedArray[A]](w.tables[tid].columns[c0].buf.data)
-        let pB = cast[nil ptr UncheckedArray[B]](w.tables[tid].columns[c1].buf.data)
+    let mt = q.matches[mIdx]
+    let tid = int(mt.tableId)
+    let c0 = int(mt.cols[0])
+    let c1 = int(mt.cols[1])
+    if tid >= 0 and tid < w.tables.len:
+      let tbl = addr w.tables[tid]
+      let n = tbl[].len
+      let nc = tbl[].columns.len
+      if n > 0 and c0 >= 0 and c0 < nc and c1 >= 0 and c1 < nc:
+        let pA = cast[nil ptr UncheckedArray[A]](tbl[].columns[c0].buf.data)
+        let pB = cast[nil ptr UncheckedArray[B]](tbl[].columns[c1].buf.data)
         if pA != nil and pB != nil:
           yield Chunk2[A, B](len: n, a: assumeAligned64(pA), b: assumeAligned64(pB))
 
 iterator chunks3*[A, B, C](w: World; q: var QueryPlan): Chunk3[A, B, C] {.inline.} =
   q.sync(w)
   for mIdx in 0 ..< q.matches.len:
-    let tid = int(q.matches[mIdx].tableId)
-    let c0 = int(q.matches[mIdx].cols[0])
-    let c1 = int(q.matches[mIdx].cols[1])
-    let c2 = int(q.matches[mIdx].cols[2])
-    if tid >= 0 and tid < w.tables.len and
-       c0 >= 0 and c0 < w.tables[tid].columns.len and
-       c1 >= 0 and c1 < w.tables[tid].columns.len and
-       c2 >= 0 and c2 < w.tables[tid].columns.len:
-      let n = w.tables[tid].len
-      if n > 0:
-        let pA = cast[nil ptr UncheckedArray[A]](w.tables[tid].columns[c0].buf.data)
-        let pB = cast[nil ptr UncheckedArray[B]](w.tables[tid].columns[c1].buf.data)
-        let pC = cast[nil ptr UncheckedArray[C]](w.tables[tid].columns[c2].buf.data)
+    let mt = q.matches[mIdx]
+    let tid = int(mt.tableId)
+    let c0 = int(mt.cols[0])
+    let c1 = int(mt.cols[1])
+    let c2 = int(mt.cols[2])
+    if tid >= 0 and tid < w.tables.len:
+      let tbl = addr w.tables[tid]
+      let n = tbl[].len
+      let nc = tbl[].columns.len
+      if n > 0 and c0 >= 0 and c0 < nc and c1 >= 0 and c1 < nc and c2 >= 0 and c2 < nc:
+        let pA = cast[nil ptr UncheckedArray[A]](tbl[].columns[c0].buf.data)
+        let pB = cast[nil ptr UncheckedArray[B]](tbl[].columns[c1].buf.data)
+        let pC = cast[nil ptr UncheckedArray[C]](tbl[].columns[c2].buf.data)
         if pA != nil and pB != nil and pC != nil:
           yield Chunk3[A, B, C](
             len: n,
@@ -182,22 +185,22 @@ iterator chunks3*[A, B, C](w: World; q: var QueryPlan): Chunk3[A, B, C] {.inline
 iterator chunks4*[A, B, C, D](w: World; q: var QueryPlan): Chunk4[A, B, C, D] {.inline.} =
   q.sync(w)
   for mIdx in 0 ..< q.matches.len:
-    let tid = int(q.matches[mIdx].tableId)
-    let c0 = int(q.matches[mIdx].cols[0])
-    let c1 = int(q.matches[mIdx].cols[1])
-    let c2 = int(q.matches[mIdx].cols[2])
-    let c3 = int(q.matches[mIdx].cols[3])
-    if tid >= 0 and tid < w.tables.len and
-       c0 >= 0 and c0 < w.tables[tid].columns.len and
-       c1 >= 0 and c1 < w.tables[tid].columns.len and
-       c2 >= 0 and c2 < w.tables[tid].columns.len and
-       c3 >= 0 and c3 < w.tables[tid].columns.len:
-      let n = w.tables[tid].len
-      if n > 0:
-        let pA = cast[nil ptr UncheckedArray[A]](w.tables[tid].columns[c0].buf.data)
-        let pB = cast[nil ptr UncheckedArray[B]](w.tables[tid].columns[c1].buf.data)
-        let pC = cast[nil ptr UncheckedArray[C]](w.tables[tid].columns[c2].buf.data)
-        let pD = cast[nil ptr UncheckedArray[D]](w.tables[tid].columns[c3].buf.data)
+    let mt = q.matches[mIdx]
+    let tid = int(mt.tableId)
+    let c0 = int(mt.cols[0])
+    let c1 = int(mt.cols[1])
+    let c2 = int(mt.cols[2])
+    let c3 = int(mt.cols[3])
+    if tid >= 0 and tid < w.tables.len:
+      let tbl = addr w.tables[tid]
+      let n = tbl[].len
+      let nc = tbl[].columns.len
+      if n > 0 and c0 >= 0 and c0 < nc and c1 >= 0 and c1 < nc and
+         c2 >= 0 and c2 < nc and c3 >= 0 and c3 < nc:
+        let pA = cast[nil ptr UncheckedArray[A]](tbl[].columns[c0].buf.data)
+        let pB = cast[nil ptr UncheckedArray[B]](tbl[].columns[c1].buf.data)
+        let pC = cast[nil ptr UncheckedArray[C]](tbl[].columns[c2].buf.data)
+        let pD = cast[nil ptr UncheckedArray[D]](tbl[].columns[c3].buf.data)
         if pA != nil and pB != nil and pC != nil and pD != nil:
           yield Chunk4[A, B, C, D](
             len: n,

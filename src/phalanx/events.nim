@@ -77,31 +77,38 @@ type
     ## Register-cached writer handle into the active 64B-aligned event buffer.
     ## Call `commit(w)` after a burst of `emit` calls to publish the new length.
     buf*: ptr AlignedBuf[E]
-    data*: nil ptr UncheckedArray[E]
+    data*: ptr UncheckedArray[E]
     len*: int
     cap*: int
 
+proc growEventBuf*[E](b: ptr AlignedBuf[E]; curLen: int): ptr UncheckedArray[E] {.noinline.} =
+  ## Cold growth path that never takes `addr w`, letting LLVM SROA keep `data`,
+  ## `len`, and `cap` strictly in CPU registers across hot emission loops.
+  b[].len = curLen
+  if curLen >= 0 and curLen < high(int):
+    b[].reserve(curLen + 1)
+  result = cast[ptr UncheckedArray[E]](b[].data)
+
 proc writer*[E](ch: var EventChannel[E]): EventWriter[E] {.inline.} =
   let b = if ch.active == 0: addr ch.buf0 else: addr ch.buf1
-  result = EventWriter[E](buf: b, data: b[].data, len: b[].len, cap: b[].cap)
-
-proc growWriter*[E](w: var EventWriter[E]) {.noinline.} =
-  let b = w.buf
-  b[].len = w.len
-  if w.len >= 0 and w.len < high(int):
-    b[].reserve(w.len + 1)
-  w.data = b[].data
-  w.cap = b[].cap
+  if b[].cap == 0:
+    b[].reserve(64)
+  result = EventWriter[E](
+    buf: b,
+    data: cast[ptr UncheckedArray[E]](b[].data),
+    len: b[].len,
+    cap: b[].cap
+  )
 
 template emit*[E](w: var EventWriter[E]; ev: E) =
-  ## Guaranteed-inlined O(1) append keeping `data`, `len`, and `cap` in registers.
+  ## Guaranteed-inlined O(1) append keeping `data`, `len`, and `cap` in registers
+  ## with zero per-item nil checks and zero stack spills.
   let n = w.len
   if unlikely(n >= w.cap):
-    growWriter(w)
-  let d = w.data
-  if d != nil:
-    d[n] = ev
-    w.len = n + 1
+    w.data = growEventBuf(w.buf, n)
+    w.cap = w.buf[].cap
+  w.data[n] = ev
+  w.len = n + 1
 
 proc commit*[E](w: var EventWriter[E]) {.inline.} =
   ## Publishes buffered writes back into the `EventChannel`.

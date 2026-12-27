@@ -12,18 +12,23 @@ import ./intrinsics
 
 const
   HeaderBytes = sizeof(uint)
+  MaxSkewLines = 8
   AlignPadBytes = CacheLineBytes + HeaderBytes
 
-proc allocAligned64*(byteCount: int): nil pointer {.inline, requires: byteCount >= 0.} =
-  ## Allocates at least `byteCount` bytes aligned to `CacheLineBytes` (64B).
+proc allocAligned64*(byteCount: int; skewLines: int = 0): nil pointer {.inline,
+    requires: byteCount >= 0 and skewLines >= 0.} =
+  ## Allocates at least `byteCount` bytes aligned to `CacheLineBytes` (64B) with
+  ## an optional cache-color offset (`skewLines` in 0..7 cache lines) to prevent
+  ## 4K/16K L1D cache-set aliasing across parallel SoA columns.
   ## Returns `nil` when `byteCount == 0`.
   if byteCount == 0:
     return nil
-  let total = byteCount + AlignPadBytes
+  let skew = (skewLines and (MaxSkewLines - 1)) * CacheLineBytes
+  let total = byteCount + AlignPadBytes + skew
   let raw = alloc(total)
   let rawAddr = cast[uint](raw)
   let minAligned = rawAddr + uint(HeaderBytes)
-  let alignedAddr = (minAligned + uint(CacheLineMask)) and (not uint(CacheLineMask))
+  let alignedAddr = ((minAligned + uint(CacheLineMask)) and (not uint(CacheLineMask))) + uint(skew)
   let headerSlot = cast[ptr uint](alignedAddr - uint(HeaderBytes))
   headerSlot[] = rawAddr
   result = cast[pointer](alignedAddr)
@@ -45,6 +50,7 @@ type
     len*: int
     cap*: int
     elemSize*: int
+    skewLines*: int
 
 proc `=destroy`*(b: AlignedRawBuf) =
   if b.data != nil:
@@ -57,11 +63,13 @@ proc `=wasMoved`*(b: var AlignedRawBuf) =
 
 proc `=copy`*(dest: var AlignedRawBuf; src: AlignedRawBuf) {.error.}
 
-func initAlignedRawBuf*(elemSize: int): AlignedRawBuf {.inline, requires: elemSize >= 0.} =
-  result = AlignedRawBuf(data: nil, len: 0, cap: 0, elemSize: elemSize)
+func initAlignedRawBuf*(elemSize: int; skewLines: int = 0): AlignedRawBuf {.inline,
+    requires: elemSize >= 0 and skewLines >= 0.} =
+  result = AlignedRawBuf(data: nil, len: 0, cap: 0, elemSize: elemSize, skewLines: skewLines)
 
-proc reserve*(b: var AlignedRawBuf; needed: int) {.noinline, requires: needed >= 0.} =
-  ## Ensures capacity for at least `needed` elements, preserving existing bytes.
+proc reserveWithLen*(b: var AlignedRawBuf; needed, curLen: int) {.noinline,
+    requires: needed >= 0 and curLen >= 0.} =
+  ## Ensures capacity for at least `needed` elements, preserving `curLen` rows.
   if needed == 0 or needed <= b.cap:
     return
   let curCap = if b.cap < 0: 0 else: b.cap
@@ -72,14 +80,19 @@ proc reserve*(b: var AlignedRawBuf; needed: int) {.noinline, requires: needed >=
   let newBytes = targetCap * b.elemSize
   if newBytes <= 0:
     return
-  let fresh = allocAligned64(newBytes)
+  let skew = if b.skewLines < 0: 0 else: b.skewLines
+  let fresh = allocAligned64(newBytes, skew)
   if fresh != nil:
-    if b.data != nil and b.len > 0:
-      copyMem(fresh, cast[pointer](b.data), b.len * b.elemSize)
+    if b.data != nil and curLen > 0:
+      copyMem(fresh, cast[pointer](b.data), curLen * b.elemSize)
     if b.data != nil:
       freeAligned64(cast[pointer](b.data))
     b.data = cast[ptr UncheckedArray[byte]](fresh)
     b.cap = targetCap
+
+proc reserve*(b: var AlignedRawBuf; needed: int) {.inline, requires: needed >= 0.} =
+  let curLen = if b.len < 0: 0 else: b.len
+  b.reserveWithLen(needed, curLen)
 
 func rawElemPtr*(b: AlignedRawBuf; row: int): pointer {.inline,
     requires: row >= 0 and row < b.cap and b.data != nil.} =

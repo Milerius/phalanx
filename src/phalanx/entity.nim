@@ -169,16 +169,31 @@ func freeEntity*(d: var EntityDir; e: EntityId): bool {.inline.} =
   d.aliveCount = d.aliveCount - 1
   result = true
 
-func setLocation*(d: var EntityDir; e: EntityId; tableId, row: uint32) {.inline.} =
+proc setLocation*(d: var EntityDir; e: EntityId; tableId, row: uint32) {.inline.} =
   let s = int(e.slot())
   if s >= 0 and s < d.records.len:
-    let oldRec = d.records[s]
-    d.records[s] = EntityRecord(
-      tableId: tableId,
-      row: row,
-      gen: oldRec.gen,
-      nextFree: oldRec.nextFree
-    )
+    let rec = addr d.records[s]
+    rec[].tableId = tableId
+    rec[].row = row
+
+proc setRowOnly*(d: var EntityDir; e: EntityId; row: uint32) {.inline.} =
+  let s = int(e.slot())
+  if s >= 0 and s < d.records.len:
+    d.records[s].row = row
+
+func getLocation*(d: EntityDir; e: EntityId; outTid, outRow: var uint32): bool {.inline.} =
+  let g = e.gen()
+  if g == 0'u32:
+    return false
+  let s = int(e.slot())
+  if s < 0 or s >= d.records.len:
+    return false
+  let rec = addr d.records[s]
+  if rec[].gen != g or rec[].tableId == InvalidTable:
+    return false
+  outTid = rec[].tableId
+  outRow = rec[].row
+  result = true
 
 func getRecord*(d: EntityDir; e: EntityId; outRec: var EntityRecord): bool {.inline.} =
   let g = e.gen()

@@ -174,12 +174,29 @@ proc testWorldSparseEventsScheduler() =
   assert w.del(e, Armor) and not w.del(e, Armor)
   assert w.get(e, Armor) == nil
 
-  # Trigger archetype table rehash (> 32 archetypes)
+  # Trigger archetype table rehash (> 32 archetypes) + MovePlan overflow (> 16 shared cols)
   for c in 0 ..< 40:
     let cid = ComponentId(10 + c)
     w.registerComponent(cid, 4)
     let te = w.spawn()
     assert w.setComponent(te, cid, uint32(c))
+  let heavy1 = w.spawn()
+  let heavy2 = w.spawn()
+  for c in 0 ..< 19:
+    let cid = ComponentId(10 + c)
+    assert w.setComponent(heavy1, cid, uint32(c + 1))
+    assert w.setComponent(heavy2, cid, uint32(c + 100))
+  assert w.removeComponent(heavy1, ComponentId(28))
+  assert w.setComponent(heavy1, ComponentId(29), 99'u32)
+
+  # Bulk addBatch / removeBatch via DSL setBatch / delBatch
+  var batchEnts = newSeq[EntityId](8)
+  for i in 0 ..< 8:
+    batchEnts[i] = w.spawnWith(
+      Pos(x: float32(i), y: 0.0'f32, z: 0.0'f32),
+      Vel(vx: 1.0'f32, vy: 0.0'f32, vz: 0.0'f32))
+  assert w.setBatch(batchEnts, Armor(val: 42'u32)) == 8
+  assert w.delBatch(batchEnts, Armor) == 8
 
   # Batch spawns (0 and non-zero)
   assert w.spawnMany(0, Pos(x: 0.0'f32, y: 0.0'f32, z: 0.0'f32), Vel(vx: 0.0'f32, vy: 0.0'f32, vz: 0.0'f32)) == 0
@@ -226,17 +243,17 @@ proc testWorldSparseEventsScheduler() =
   ch.reserveActive(8)
   ch.send(DmgEv(target: e3, amount: 3'i32))
   var wr = ch.writer()
-  for i in 0 ..< 20:
+  for i in 0 ..< 80:
     wr.emit(DmgEv(target: e3, amount: 1'i32))
   wr.commit()
-  assert ch.pendingCount() == 21
+  assert ch.pendingCount() == 81
   ch.swap()
   ch.reserveActive(4)
   ch.send(DmgEv(target: e3, amount: 2'i32))
   var cur1 = initEventCursor()
   var cnt1 = 0
   for ev in drainUnread(ch, cur1): inc cnt1
-  assert cnt1 == 22
+  assert cnt1 == 82
   ch.swap()
   ch.send(DmgEv(target: e3, amount: 4'i32))
   var cnt2 = 0

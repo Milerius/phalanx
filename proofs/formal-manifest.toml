@@ -3,7 +3,7 @@
 
 [[covered]]
 file = "src/phalanx/entity.nim"
-sha256_prefix = "b8c1d3030d5a0e3c"
+sha256_prefix = "90c65c809cb5ea86"
 proofs = "lean:nextGenNonZero,nextGenDistinct + tla:entity_lifecycle"
 
 [[covered]]
@@ -18,12 +18,12 @@ proofs = "lean:pageIndexRoundTrip + staticContracts"
 
 [[covered]]
 file = "src/phalanx/table.nim"
-sha256_prefix = "f3fc679cefb12ee6"
+sha256_prefix = "c19b1be574de11be"
 proofs = "lean:swapRemoveReducesLen + tla:archetype_migration + staticContracts"
 
 [[covered]]
 file = "src/phalanx/world.nim"
-sha256_prefix = "6c556ac0351a5923"
+sha256_prefix = "f41cacdfe1bfafe1"
 proofs = "tla:archetype_migration + staticContracts"
 
 [[covered]]

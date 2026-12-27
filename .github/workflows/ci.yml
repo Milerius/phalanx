@@ -1,0 +1,81 @@
+name: Phalanx CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  NIMONY_REF: c3922017
+
+jobs:
+  verify:
+    name: Formal, Unit, WASM, Coverage, and Ratchets
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout phalanx
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies (Clang, LLVM, Just, Java 21, Node)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm just openjdk-21-jre-headless curl git xz-utils ca-certificates
+
+      - name: Setup Node.js for WASM32 verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Lean 4 via elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache TLC (tla2tools.jar)
+        id: cache-tla
+        uses: actions/cache@v4
+        with:
+          path: .cache/tla
+          key: tla2tools-v1.8.0
+
+      - name: Download tla2tools.jar
+        if: steps.cache-tla.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache/tla
+          curl -fsSL -o .cache/tla/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+
+      - name: Cache Nimony toolchain
+        id: cache-nimony
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/nimony-toolchain/bin
+            /tmp/nimony-toolchain/lib
+            /tmp/nimony-toolchain/src
+          key: nimony-${{ runner.os }}-${{ env.NIMONY_REF }}-v1
+
+      - name: Build Nimony toolchain (bootstrap Nim 2.x + nimony)
+        if: steps.cache-nimony.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://nim-lang.org/download/nim-2.2.4-linux_x64.tar.xz -o /tmp/nim.tar.xz
+          tar -xf /tmp/nim.tar.xz -C /tmp
+          export PATH="/tmp/nim-2.2.4/bin:$PATH"
+          git clone https://github.com/nim-lang/nimony.git /tmp/nimony-toolchain
+          cd /tmp/nimony-toolchain
+          git checkout "${{ env.NIMONY_REF }}"
+          git submodule update --init --recursive
+          nim c -d:release src/hastur.nim
+          ./src/hastur build --nimony
+
+      - name: Run full Phalanx zero-bug gate (`just check`)
+        env:
+          NIMONY: /tmp/nimony-toolchain/bin/nimony
+        run: |
+          just check

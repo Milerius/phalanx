@@ -77,10 +77,17 @@ def main():
     run([out_bin], cwd=COV_DIR, env=env)
 
     profdata = os.path.join(COV_DIR, "phalanx.profdata")
-    run(["xcrun", "llvm-profdata", "merge", "-sparse", profraw, "-o", profdata])
+    if sys.platform == "darwin" and shutil.which("xcrun"):
+        profdata_cmd = ["xcrun", "llvm-profdata"]
+        cov_cmd = ["xcrun", "llvm-cov"]
+    else:
+        profdata_cmd = [shutil.which("llvm-profdata") or "llvm-profdata"]
+        cov_cmd = [shutil.which("llvm-cov") or "llvm-cov"]
+
+    run([*profdata_cmd, "merge", "-sparse", profraw, "-o", profdata])
 
     raw_json = run([
-        "xcrun", "llvm-cov", "export", f"-instr-profile={profdata}", out_bin,
+        *cov_cmd, "export", f"-instr-profile={profdata}", out_bin,
     ]).stdout
     data = json.loads(raw_json)["data"][0]
 

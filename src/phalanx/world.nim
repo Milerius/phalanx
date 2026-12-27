@@ -24,6 +24,7 @@ type
   World* = object
     entities*: EntityDir
     tables*: seq[ArchetypeTable]
+    movePlans*: seq[MovePlan]
     compSizes*: array[MaxComponents, int]
     compRegistered*: array[MaxComponents, bool]
     compCount*: int
@@ -100,6 +101,7 @@ func initWorld*(): World =
   result = World(
     entities: initEntityDir(),
     tables: @[],
+    movePlans: @[],
     compCount: 0,
     archetypeEpoch: 1'u32,
     hashSlots: initHashSlots(InitialHashCap),
@@ -151,82 +153,182 @@ proc despawn*(w: var World; e: EntityId): bool {.inline.} =
       w.entities.setLocation(moved, rec.tableId, rec.row)
   result = w.entities.freeEntity(e)
 
-func resolveAddEdge(w: var World; srcTid: int; cid: ComponentId): int {.inline,
+func createAddPlan*(w: var World; srcTid: int; cid: ComponentId): int32 {.noinline,
+    requires: srcTid >= 0 and srcTid < w.tables.len.} =
+  ## Cold path: creates/finds destination table and precomputes symmetric MovePlans.
+  let dstMask = withBit(w.tables[srcTid].mask, cid)
+  let dstTid = int(w.getOrCreateTable(dstMask))
+  if srcTid >= w.tables.len or dstTid < 0 or dstTid >= w.tables.len:
+    return NoEdge
+  let addPlan = buildMovePlan(w.tables[srcTid], w.tables[dstTid], int32(dstTid), int(cid), -1)
+  let needRev = w.tables[dstTid].removeEdges[int(cid)] == NoEdge
+  let remPlan = buildMovePlan(w.tables[dstTid], w.tables[srcTid], int32(srcTid), -1, int(cid))
+  let addPid = int32(w.movePlans.len)
+  w.movePlans.add(addPlan)
+  if srcTid < w.tables.len:
+    w.tables[srcTid].addEdges[int(cid)] = addPid
+  if needRev:
+    let remPid = int32(w.movePlans.len)
+    w.movePlans.add(remPlan)
+    if dstTid < w.tables.len:
+      w.tables[dstTid].removeEdges[int(cid)] = remPid
+  result = addPid
+
+func createRemovePlan*(w: var World; srcTid: int; cid: ComponentId): int32 {.noinline,
+    requires: srcTid >= 0 and srcTid < w.tables.len.} =
+  ## Cold path: creates/finds destination table and precomputes symmetric MovePlans.
+  let dstMask = withoutBit(w.tables[srcTid].mask, cid)
+  let dstTid = int(w.getOrCreateTable(dstMask))
+  if srcTid >= w.tables.len or dstTid < 0 or dstTid >= w.tables.len:
+    return NoEdge
+  let remPlan = buildMovePlan(w.tables[srcTid], w.tables[dstTid], int32(dstTid), -1, int(cid))
+  let needRev = w.tables[dstTid].addEdges[int(cid)] == NoEdge
+  let addPlan = buildMovePlan(w.tables[dstTid], w.tables[srcTid], int32(srcTid), int(cid), -1)
+  let remPid = int32(w.movePlans.len)
+  w.movePlans.add(remPlan)
+  if srcTid < w.tables.len:
+    w.tables[srcTid].removeEdges[int(cid)] = remPid
+  if needRev:
+    let addPid = int32(w.movePlans.len)
+    w.movePlans.add(addPlan)
+    if dstTid < w.tables.len:
+      w.tables[dstTid].addEdges[int(cid)] = addPid
+  result = remPid
+
+func resolveAddPlan*(w: var World; srcTid: int; cid: ComponentId): int32 {.inline,
     requires: srcTid >= 0 and srcTid < w.tables.len.} =
   let cached = w.tables[srcTid].addEdges[int(cid)]
   if cached >= 0'i32:
-    return int(cached)
-  let dstMask = withBit(w.tables[srcTid].mask, cid)
-  let dstTid = int(w.getOrCreateTable(dstMask))
-  if srcTid < w.tables.len:
-    w.tables[srcTid].addEdges[int(cid)] = int32(dstTid)
-  if dstTid >= 0 and dstTid < w.tables.len:
-    w.tables[dstTid].removeEdges[int(cid)] = int32(srcTid)
-  result = dstTid
+    return cached
+  result = w.createAddPlan(srcTid, cid)
 
-func resolveRemoveEdge(w: var World; srcTid: int; cid: ComponentId): int {.inline,
+func resolveRemovePlan*(w: var World; srcTid: int; cid: ComponentId): int32 {.inline,
     requires: srcTid >= 0 and srcTid < w.tables.len.} =
   let cached = w.tables[srcTid].removeEdges[int(cid)]
   if cached >= 0'i32:
-    return int(cached)
-  let dstMask = withoutBit(w.tables[srcTid].mask, cid)
-  let dstTid = int(w.getOrCreateTable(dstMask))
-  if srcTid < w.tables.len:
-    w.tables[srcTid].removeEdges[int(cid)] = int32(dstTid)
-  if dstTid >= 0 and dstTid < w.tables.len:
-    w.tables[dstTid].addEdges[int(cid)] = int32(srcTid)
-  result = dstTid
+    return cached
+  result = w.createRemovePlan(srcTid, cid)
 
-proc migrateEntity(w: var World; e: EntityId; srcTid, srcRow, dstTid: int): int {.inline.} =
+proc migrateEntityWithPlan*(w: var World; e: EntityId; srcTid, srcRow: int;
+                            planIdx: int32): int {.inline.} =
+  ## Fused O(1) single-pass entity migration using a cached `MovePlan`.
+  let pIdx = int(planIdx)
+  if pIdx < 0 or pIdx >= w.movePlans.len:
+    return -1
+  let planPtr = addr w.movePlans[pIdx]
+  let dstTid = int(planPtr[].dstTid)
   if srcTid < 0 or srcTid >= w.tables.len or dstTid < 0 or dstTid >= w.tables.len:
     return -1
   if srcTid == dstTid:
     return srcRow
   if srcRow < 0 or srcRow >= w.tables[srcTid].len:
     return -1
-  let dstRow = w.tables[dstTid].pushRowUninit(e)
   let dstPtr = addr w.tables[dstTid]
   let srcPtr = addr w.tables[srcTid]
-  copySharedColumnsChecked(dstPtr[], dstRow, srcPtr[], srcRow)
-  let moved = swapRemoveRowChecked(srcPtr[], srcRow)
+  let dstRow = dstPtr[].pushRowUninit(e)
+  let moved = moveRowFused(dstPtr[], dstRow, srcPtr[], srcRow, planPtr)
   if not moved.isNull():
-    w.entities.setLocation(moved, uint32(srcTid), uint32(srcRow))
+    w.entities.setRowOnly(moved, uint32(srcRow))
   w.entities.setLocation(e, uint32(dstTid), uint32(dstRow))
   result = dstRow
 
 proc setComponent*[T](w: var World; e: EntityId; cid: ComponentId; val: T): bool {.inline.} =
-  ## Adds or overwrites component `cid` on entity `e` using O(1) edge caching.
-  var rec = EntityRecord(tableId: InvalidTable, row: 0'u32, gen: 0'u32, nextFree: InvalidSlot)
-  if not w.entities.getRecord(e, rec):
+  ## Adds or overwrites component `cid` on entity `e` using O(1) cached `MovePlan`.
+  var tidU = InvalidTable
+  var rowU = 0'u32
+  if not w.entities.getLocation(e, tidU, rowU):
     return false
-  let srcTid = int(rec.tableId)
-  let srcRow = int(rec.row)
+  let srcTid = int(tidU)
+  let srcRow = int(rowU)
   if srcTid < 0 or srcTid >= w.tables.len:
     return false
-  if w.tables[srcTid].hasComponent(cid):
-    w.tables[srcTid].writeComponentChecked(srcRow, cid, val)
+  let existCol = int(w.tables[srcTid].colOfComp[int(cid)])
+  if existCol >= 0:
+    w.tables[srcTid].writeColumnAt(srcRow, existCol, val)
     return true
-  let dstTid = w.resolveAddEdge(srcTid, cid)
-  let dstRow = w.migrateEntity(e, srcTid, srcRow, dstTid)
+  let pid = w.resolveAddPlan(srcTid, cid)
+  let pIdx = int(pid)
+  if pIdx < 0 or pIdx >= w.movePlans.len:
+    return false
+  let dstTid = int(w.movePlans[pIdx].dstTid)
+  let addedCol = int(w.movePlans[pIdx].addedCol)
+  let dstRow = w.migrateEntityWithPlan(e, srcTid, srcRow, pid)
   if dstRow >= 0 and dstTid >= 0 and dstTid < w.tables.len:
-    w.tables[dstTid].writeComponentChecked(dstRow, cid, val)
+    w.tables[dstTid].writeColumnAt(dstRow, addedCol, val)
     return true
   result = false
 
 proc removeComponent*(w: var World; e: EntityId; cid: ComponentId): bool {.inline.} =
-  ## Removes component `cid` from entity `e` via O(1) cached graph edge.
-  var rec = EntityRecord(tableId: InvalidTable, row: 0'u32, gen: 0'u32, nextFree: InvalidSlot)
-  if not w.entities.getRecord(e, rec):
+  ## Removes component `cid` from entity `e` via O(1) cached `MovePlan`.
+  var tidU = InvalidTable
+  var rowU = 0'u32
+  if not w.entities.getLocation(e, tidU, rowU):
     return false
-  let srcTid = int(rec.tableId)
-  let srcRow = int(rec.row)
+  let srcTid = int(tidU)
+  let srcRow = int(rowU)
   if srcTid < 0 or srcTid >= w.tables.len:
     return false
   if not w.tables[srcTid].hasComponent(cid):
     return false
-  let dstTid = w.resolveRemoveEdge(srcTid, cid)
-  let dstRow = w.migrateEntity(e, srcTid, srcRow, dstTid)
+  let pid = w.resolveRemovePlan(srcTid, cid)
+  let dstRow = w.migrateEntityWithPlan(e, srcTid, srcRow, pid)
   result = dstRow >= 0
+
+proc addBatch*[T](w: var World; ents: seq[EntityId]; cid: ComponentId; val: T): int {.
+    ensures: result >= 0.} =
+  ## Bulk-adds component `cid` to every live entity in `ents`, pre-reserving
+  ## the target archetype capacity on uniform batches. Returns count updated.
+  var updated = 0
+  if ents.len > 0:
+    var tid0 = InvalidTable
+    var row0 = 0'u32
+    if w.entities.getLocation(ents[0], tid0, row0):
+      let sTid = int(tid0)
+      if sTid >= 0 and sTid < w.tables.len and not w.tables[sTid].hasComponent(cid):
+        let pid = w.resolveAddPlan(sTid, cid)
+        let pIdx = int(pid)
+        if pIdx >= 0 and pIdx < w.movePlans.len:
+          let dTid = int(w.movePlans[pIdx].dstTid)
+          if dTid >= 0 and dTid < w.tables.len:
+            let curLen = w.tables[dTid].len
+            if curLen >= 0 and curLen <= high(int) - ents.len:
+              let needed = curLen + ents.len
+              if needed >= 0:
+                w.tables[dTid].reserveRows(needed)
+  for i in 0 ..< ents.len:
+    {.invariant: updated >= 0.}
+    if w.setComponent(ents[i], cid, val):
+      if updated < high(int):
+        inc updated
+  result = updated
+
+proc removeBatch*(w: var World; ents: seq[EntityId]; cid: ComponentId): int {.
+    ensures: result >= 0.} =
+  ## Bulk-removes component `cid` from every live entity in `ents`, pre-reserving
+  ## the target archetype capacity on uniform batches. Returns count updated.
+  var updated = 0
+  if ents.len > 0:
+    var tid0 = InvalidTable
+    var row0 = 0'u32
+    if w.entities.getLocation(ents[0], tid0, row0):
+      let sTid = int(tid0)
+      if sTid >= 0 and sTid < w.tables.len and w.tables[sTid].hasComponent(cid):
+        let pid = w.resolveRemovePlan(sTid, cid)
+        let pIdx = int(pid)
+        if pIdx >= 0 and pIdx < w.movePlans.len:
+          let dTid = int(w.movePlans[pIdx].dstTid)
+          if dTid >= 0 and dTid < w.tables.len:
+            let curLen = w.tables[dTid].len
+            if curLen >= 0 and curLen <= high(int) - ents.len:
+              let needed = curLen + ents.len
+              if needed >= 0:
+                w.tables[dTid].reserveRows(needed)
+  for i in 0 ..< ents.len:
+    {.invariant: updated >= 0.}
+    if w.removeComponent(ents[i], cid):
+      if updated < high(int):
+        inc updated
+  result = updated
 
 func hasComponent*(w: World; e: EntityId; cid: ComponentId): bool {.inline.} =
   var rec = EntityRecord(tableId: InvalidTable, row: 0'u32, gen: 0'u32, nextFree: InvalidSlot)

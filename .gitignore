@@ -9,6 +9,7 @@ target/
 *.profraw
 *.profdata
 coverage/
+.cache/
 benchmarks/vendor/
 benchmarks/build/
 benchmarks/rust_bevy/target/
