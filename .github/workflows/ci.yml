@@ -21,11 +21,11 @@ jobs:
       - name: Checkout phalanx
         uses: actions/checkout@v4
 
-      - name: Install system dependencies (Clang, LLVM, Just, Java 21, Node)
+      - name: Install system dependencies (Clang, LLVM, Just, Java 21, jq)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang llvm just openjdk-21-jre-headless curl git xz-utils ca-certificates
+            clang llvm gcc g++ just openjdk-21-jre-headless curl git xz-utils jq ca-certificates
 
       - name: Setup Node.js for WASM32 verification
         uses: actions/setup-node@v4
@@ -55,24 +55,38 @@ jobs:
         id: cache-nimony
         uses: actions/cache@v4
         with:
-          path: |
-            /tmp/nimony-toolchain/bin
-            /tmp/nimony-toolchain/lib
-            /tmp/nimony-toolchain/src
-          key: nimony-${{ runner.os }}-${{ env.NIMONY_REF }}-v1
+          path: /tmp/nimony-toolchain
+          key: nimony-${{ runner.os }}-${{ env.NIMONY_REF }}-v2
 
-      - name: Build Nimony toolchain (bootstrap Nim 2.x + nimony)
+      - name: Build Nimony toolchain (bootstrap Nim + hastur)
         if: steps.cache-nimony.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL https://nim-lang.org/download/nim-2.2.4-linux_x64.tar.xz -o /tmp/nim.tar.xz
-          tar -xf /tmp/nim.tar.xz -C /tmp
-          export PATH="/tmp/nim-2.2.4/bin:$PATH"
+          set -euo pipefail
+          # 1. Fetch latest Nim devel nightly (same strategy as nim-lang/nimony CI)
+          mkdir -p /tmp/nim
+          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/nim-lang/nightlies/releases?per_page=100" | \
+            jq -r '[ .[] | select(.tag_name | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}-devel-")) ] | first | .assets[] | select(.name | endswith("-linux_x64.tar.xz")) | .browser_download_url')
+          curl -fsSL -o /tmp/nim.tar.xz "$url"
+          tar -xf /tmp/nim.tar.xz --strip-components=1 -C /tmp/nim
+          rm -f /tmp/nim.tar.xz
+
+          # 2. Overlay latest Nim compiler sources for nifler
+          git clone --depth 1 --branch devel https://github.com/nim-lang/Nim /tmp/nim-src
+          cp -a /tmp/nim-src/compiler/. /tmp/nim/compiler/
+          cp -a /tmp/nim-src/lib/packages/docutils/. /tmp/nim/lib/packages/docutils/
+          export PATH="/tmp/nim/bin:$PATH"
+
+          # 3. Clone pinned Nimony and build all tools via hastur
           git clone https://github.com/nim-lang/nimony.git /tmp/nimony-toolchain
           cd /tmp/nimony-toolchain
           git checkout "${{ env.NIMONY_REF }}"
           git submodule update --init --recursive
-          nim c -d:release src/hastur.nim
-          ./src/hastur build --nimony
+          mkdir -p /tmp/nim/dist
+          ln -sf /tmp/nimony-toolchain /tmp/nim/dist/nimony
+          nim c -r src/hastur/hastur --release build all
 
       - name: Run full Phalanx zero-bug gate (`just check`)
         env:
