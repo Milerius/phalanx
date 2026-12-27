@@ -30,26 +30,43 @@ priv fn bench_spawn_batch() -> BenchRes {
 }
 
 @inline
-priv fn step_iter2(mut t: ArchetypeTable) {
-    let n: u64 = t.len
+priv fn step_iter2_slices(mut ps: [Pos], vs: [Vel]) {
+    let n: u64 = std.num.min(ps.len(), vs.len())
     for i in 0..n {
-        let p: Pos = t.pos_col[i]
-        let v: Vel = t.vel_col[i]
-        t.pos_col[i] = Pos { x: p.x + v.vx, y: p.y + v.vy, z: p.z + v.vz, pad: p.pad }
+        let p: Pos = ps[i]
+        let v: Vel = vs[i]
+        ps[i] = Pos { x: p.x + v.vx, y: p.y + v.vy, z: p.z + v.vz, pad: p.pad }
     }
 }
 
 @overflow(wrap)
 @inline
-priv fn step_iter3(mut t: ArchetypeTable) {
-    let n: u64 = t.len
+priv fn step_iter3_slices(mut ps: [Pos], vs: [Vel], mut hs: [Health]) {
+    let n0: u64 = std.num.min(ps.len(), vs.len())
+    let n: u64 = std.num.min(n0, hs.len())
     for i in 0..n {
-        let p: Pos = t.pos_col[i]
-        let v: Vel = t.vel_col[i]
-        let h: Health = t.health_col[i]
-        t.pos_col[i] = Pos { x: p.x + v.vx, y: p.y + v.vy, z: p.z + v.vz, pad: p.pad }
-        t.health_col[i] = Health { hp: h.hp + 1, max_hp: h.max_hp }
+        let p: Pos = ps[i]
+        let v: Vel = vs[i]
+        let h: Health = hs[i]
+        ps[i] = Pos { x: p.x + v.vx, y: p.y + v.vy, z: p.z + v.vz, pad: p.pad }
+        hs[i] = Health { hp: h.hp + 1, max_hp: h.max_hp }
     }
+}
+
+@inline
+priv fn step_iter2(mut t: ArchetypeTable) {
+    let ps: [Pos] = t.pos_col.view_of_mut()
+    let vs: [Vel] = t.vel_col.view_of()
+    step_iter2_slices(mut ps, vs)
+}
+
+@overflow(wrap)
+@inline
+priv fn step_iter3(mut t: ArchetypeTable) {
+    let ps: [Pos] = t.pos_col.view_of_mut()
+    let vs: [Vel] = t.vel_col.view_of()
+    let hs: [Health] = t.health_col.view_of_mut()
+    step_iter3_slices(mut ps, vs, mut hs)
 }
 
 priv fn bench_iter2() -> BenchRes {
@@ -182,15 +199,17 @@ priv fn bench_sparse_churn() -> BenchRes {
         for _i in 0..50_000u64 { ents.push(w.spawn()) }
         let sp = SparsePool.new<Status>()
         let t0: u64 = std.perf.now_ns()
+        let es: [u64] = ents.view_of()
         for i in 0..50_000u64 {
-            let _ok = sp.upsert(ents[i], Status { code: (i & 7).to_i32(), ticks: 10 })
+            let _ok = sp.upsert(es[i], Status { code: (i & 7).to_i32(), ticks: 10 })
         }
         let acc: i64 = 0
-        for i in 0..sp.dense_values.len() {
-            acc += sp.dense_values[i].ticks.to_i64()
+        let dv: [Status] = sp.dense_values.view_of()
+        for i in 0..dv.len() {
+            acc += dv[i].ticks.to_i64()
         }
         for i in 0..50_000u64 {
-            let _ok = sp.remove(ents[i])
+            let _ok = sp.remove(es[i])
         }
         let dt: u64 = std.perf.now_ns() - t0
         if dt < best { best = dt }
@@ -212,11 +231,12 @@ priv fn bench_table_add_remove() -> BenchRes {
             ))
         }
         let t0: u64 = std.perf.now_ns()
+        let es: [u64] = ents.view_of()
         for i in 0..20_000u64 {
-            let _ok = w.set_armor(ents[i], Armor { val: i.to_u32() })
+            let _ok = w.set_armor(es[i], Armor { val: i.to_u32() })
         }
         for i in 0..20_000u64 {
-            let _ok = w.remove_component(ents[i], CID_ARMOR)
+            let _ok = w.remove_component(es[i], CID_ARMOR)
         }
         let dt: u64 = std.perf.now_ns() - t0
         if dt < best { best = dt }

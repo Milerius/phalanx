@@ -58,21 +58,20 @@ To compare modern systems languages and compilers apples-to-apples on the exact 
 
 | Benchmark | Nimony-C | Nimony-Nat | C++26-Clang | C++26-FTLC | Zig 0.17 | Blood 0.0.25 | Clever-C | Clever-LLVM |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `spawn_batch_100k` | 0.266 ms | 0.936 ms | **0.122 ms** | 0.498 ms | 0.267 ms | 0.369 ms | 1.448 ms | 1.104 ms |
-| `iter2_100k_x50` | **2.805 ms** | 5.494 ms | 2.824 ms | 4.383 ms | 3.929 ms | 3.583 ms | 9.040 ms | 7.016 ms |
-| `iter3_100k_x50` | 3.932 ms | 8.032 ms | **3.829 ms** | 5.517 ms | 5.102 ms | 5.300 ms | 13.514 ms | 11.299 ms |
-| `iter_frag16_100k_x50` | **2.884 ms** | 5.793 ms | 2.911 ms | 4.421 ms | 3.938 ms | 3.599 ms | 7.221 ms | 7.185 ms |
-| `churn_sparse_50k` | 0.351 ms | 0.452 ms | 0.250 ms | 0.199 ms | **0.144 ms** | 0.412 ms | 0.417 ms | 0.518 ms |
-| `add_remove_table_20k` | 0.429 ms | 0.832 ms | **0.358 ms** | 0.393 ms | 0.505 ms | 0.462 ms | 1.277 ms | 1.233 ms |
-| `events_100k_x10` | 0.642 ms | 1.526 ms | 0.661 ms | 0.916 ms | 0.887 ms | **0.636 ms** | 1.174 ms | 2.625 ms |
+| `spawn_batch_100k` | 0.276 ms | 1.015 ms | **0.154 ms** | 0.502 ms | 0.333 ms | 0.171 ms | 1.496 ms | 1.234 ms |
+| `iter2_100k_x50` | 2.781 ms | 5.465 ms | 2.809 ms | 4.353 ms | 3.850 ms | **2.680 ms** | 9.056 ms | 6.950 ms |
+| `iter3_100k_x50` | 3.866 ms | 6.898 ms | **3.784 ms** | 5.418 ms | 5.049 ms | 4.102 ms | 13.454 ms | 11.276 ms |
+| `iter_frag16_100k_x50` | 2.861 ms | 5.653 ms | 2.864 ms | 4.340 ms | 3.879 ms | **2.713 ms** | 7.206 ms | 7.041 ms |
+| `churn_sparse_50k` | 0.355 ms | 0.501 ms | 0.249 ms | 0.204 ms | **0.152 ms** | 0.276 ms | 0.416 ms | 0.532 ms |
+| `add_remove_table_20k` | 0.423 ms | 0.833 ms | **0.368 ms** | 0.394 ms | 0.414 ms | 0.433 ms | 1.273 ms | 1.190 ms |
+| `events_100k_x10` | 0.639 ms | 1.523 ms | 0.656 ms | 0.922 ms | 0.869 ms | **0.634 ms** | 1.158 ms | 2.618 ms |
 
 Key takeaways:
-- **Nimony-C** takes **#1 overall** on `iter2_100k_x50` (`2.805 ms`) and `iter_frag16_100k_x50` (`2.884 ms`), beating even Pure C++26 Clang++ and Flecs.
-- **Pure non-OOP C++26 (Clang++)** leads `spawn_batch_100k` (`0.122 ms`), `iter3_100k_x50` (`3.829 ms`), and archetype `add_remove_table_20k` (`0.358 ms`); **FTLC 0.4.27** (`a64-macos` experimental) beats Clang++ on `churn_sparse_50k` (`0.199 ms`) and beats EnTT and `bevy_ecs` on 6/7 benchmarks while enforcing C++26 P2900 `pre`/`post`/`contract_assert` contracts and `--diff-opt` (`-O0` vs `-O3`) equivalence.
-- **Zig 0.17.1** takes **#1 overall** on `churn_sparse_50k` (`0.144 ms`, 6.1x faster than EnTT and 18.6x faster than Flecs) with `comptime` proofs and Debug/ReleaseSafe verification.
-- **Blood 0.0.25** takes **#1 overall** on `events_100k_x10` (`0.636 ms`) and runs `iter2`/`iter_frag16` in `3.58 ms` with zero unsafe code, full bounds checks, and `pkg/verify` exhaustive BFS model checking + break-the-fix mutation gates.
+- **Blood 0.0.25** (`--opt 3 --lto thin`, `view_of_mut` hoisted slices, 100% BIR loop-proved bounds) takes **#1 overall** on `iter2_100k_x50` (`2.680 ms`), `iter_frag16_100k_x50` (`2.713 ms`), and `events_100k_x10` (`0.634 ms`), and hits `0.171 ms` on `spawn_batch_100k` with zero unsafe code, zero lifetimes, and `pkg/verify` exhaustive BFS model checking + break-the-fix mutation gates.
+- **Nimony-C** stays right at the top across all 7 benchmarks (`2.781 ms` `iter2`, `2.861 ms` `iter_frag16`, `0.639 ms` `events`), beating EnTT, Flecs, and `bevy_ecs` while shipping a **31.0 KiB** standalone WASM32 binary (`7.883 ms` on Node V8).
+- **Pure non-OOP C++26 (Clang++)** leads `spawn_batch_100k` (`0.154 ms`), `iter3_100k_x50` (`3.784 ms`), and archetype `add_remove_table_20k` (`0.368 ms`); **FTLC 0.4.27** (`a64-macos` experimental) beats Clang++ on `churn_sparse_50k` (`0.204 ms`) and beats EnTT and `bevy_ecs` on 6/7 benchmarks while enforcing C++26 P2900 `pre`/`post`/`contract_assert` contracts and `--diff-opt` (`-O0` vs `-O3`) equivalence.
+- **Zig 0.17.1** takes **#1 overall** on `churn_sparse_50k` (`0.152 ms`, 5.7x faster than EnTT and 20x faster than Flecs) with `comptime` proofs and Debug/ReleaseSafe verification.
 - **CleverLang 0.4.3** proves **49/49 formal laws** (`clever prove`: 17 LRAT-checked BV/Data kernel laws + 32 Lean 4 proofs) and passes **119/119** `clever test` laws while beating `bevy_ecs` on spawn, sparse churn, table add/remove, and events.
-- **Phalanx-WASM32 (`nimony w`, Node V8 JIT)** runs `iter2_100k_x50` in **8.358 ms** (checksum `32400000`) from a **31,746 B (31.0 KiB)** standalone binary.
 
 ---
 

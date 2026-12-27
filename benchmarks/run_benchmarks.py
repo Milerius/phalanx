@@ -89,12 +89,12 @@ def main():
 
     blood = find_tool("blood", ("~/.blood/bin",))
     if blood:
-        print("Building Phalanx (Blood --opt 3 BLOOD_CPU=native)...")
+        print("Building Phalanx (Blood --opt 3 --lto thin BLOOD_CPU=native)...")
         blood_bin = os.path.join(BUILD, "phalanx_blood")
         blood_env = os.environ.copy()
         blood_env["BLOOD_CPU"] = "native"
         run_cmd(
-            [blood, "build", "--opt", "3", "-o", blood_bin],
+            [blood, "build", "--opt", "3", "--lto", "thin", "-o", blood_bin],
             cwd=os.path.join(ROOT, "ports", "blood"),
             env=blood_env,
         )

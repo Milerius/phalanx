@@ -381,7 +381,7 @@ pub struct ColCopyOp {
 
 pub struct MovePlan {
     pub dst_tid: i32
-    pub shared_cids: Vec<u8>
+    pub shared_mask: u8
     pub added_cid: i16
     pub removed_cid: i16
 }
@@ -423,16 +423,10 @@ pub fn ArchetypeTable.new(id: u32, mask: ComponentMask) -> ArchetypeTable {
 }
 
 priv fn build_move_plan(src_mask: ComponentMask, dst_mask: ComponentMask, dst_tid: i32, added_cid: i16, removed_cid: i16) -> MovePlan {
-    let shared: Vec<u8> = []
-    for cid_u64 in 0..8u64 {
-        let cid: u8 = cid_u64.to_u8()
-        if mask_has_bit(src_mask, cid) && mask_has_bit(dst_mask, cid) {
-            shared.push(cid)
-        }
-    }
+    let shared: u8 = (src_mask.w0 & dst_mask.w0 & 0xFFu64).to_u8()
     MovePlan {
         dst_tid,
-        shared_cids: shared,
+        shared_mask: shared,
         added_cid,
         removed_cid,
     }
@@ -645,10 +639,14 @@ priv fn World.create_remove_plan(mut w: World, src_tid: u64, cid: u8) -> i32 {
     rem_pid
 }
 
+@overflow(wrap)
 @inline
 priv fn World.migrate_entity(mut w: World, e: u64, src_tid: u64, src_row: u64, pid: i32) -> u64 {
-    let dst_tid: u64 = w.move_plans[pid.to_u64()].dst_tid.to_u64()
+    let plan_idx: u64 = pid.to_u64()
+    let dst_tid: u64 = w.move_plans[plan_idx].dst_tid.to_u64()
     if src_tid == dst_tid { return src_row }
+    let shared: u8 = w.move_plans[plan_idx].shared_mask
+    let rem_cid: i16 = w.move_plans[plan_idx].removed_cid
     let last: u64 = w.tables[src_tid].len - 1
     let need_swap: bool = src_row < last
     let dst_row: u64 = w.tables[dst_tid].len
@@ -662,45 +660,47 @@ priv fn World.migrate_entity(mut w: World, e: u64, src_tid: u64, src_row: u64, p
     }
     w.tables[src_tid].entities.truncate(last)
 
-    let sc_len: u64 = w.move_plans[pid.to_u64()].shared_cids.len()
-    for k in 0..sc_len {
-        let cid: u8 = w.move_plans[pid.to_u64()].shared_cids[k]
-        if cid == CID_POS {
-            let v: Pos = w.tables[src_tid].pos_col[src_row]
-            w.tables[dst_tid].pos_col.push(v)
-            swap_remove_pos(mut w.tables[src_tid].pos_col, src_row, last)
-        } else if cid == CID_VEL {
-            let v: Vel = w.tables[src_tid].vel_col[src_row]
-            w.tables[dst_tid].vel_col.push(v)
-            swap_remove_vel(mut w.tables[src_tid].vel_col, src_row, last)
-        } else if cid == CID_HEALTH {
-            let v: Health = w.tables[src_tid].health_col[src_row]
-            w.tables[dst_tid].health_col.push(v)
-            swap_remove_health(mut w.tables[src_tid].health_col, src_row, last)
-        } else if cid == CID_ARMOR {
-            let v: Armor = w.tables[src_tid].armor_col[src_row]
-            w.tables[dst_tid].armor_col.push(v)
-            swap_remove_armor(mut w.tables[src_tid].armor_col, src_row, last)
-        } else if cid == CID_TAG0 {
-            let v: Tag = w.tables[src_tid].tag0_col[src_row]
-            w.tables[dst_tid].tag0_col.push(v)
-            swap_remove_tag(mut w.tables[src_tid].tag0_col, src_row, last)
-        } else if cid == CID_TAG1 {
-            let v: Tag = w.tables[src_tid].tag1_col[src_row]
-            w.tables[dst_tid].tag1_col.push(v)
-            swap_remove_tag(mut w.tables[src_tid].tag1_col, src_row, last)
-        } else if cid == CID_TAG2 {
-            let v: Tag = w.tables[src_tid].tag2_col[src_row]
-            w.tables[dst_tid].tag2_col.push(v)
-            swap_remove_tag(mut w.tables[src_tid].tag2_col, src_row, last)
-        } else if cid == CID_TAG3 {
-            let v: Tag = w.tables[src_tid].tag3_col[src_row]
-            w.tables[dst_tid].tag3_col.push(v)
-            swap_remove_tag(mut w.tables[src_tid].tag3_col, src_row, last)
-        }
+    if (shared & 1u8) != 0 {
+        let v: Pos = w.tables[src_tid].pos_col[src_row]
+        w.tables[dst_tid].pos_col.push(v)
+        swap_remove_pos(mut w.tables[src_tid].pos_col, src_row, last)
+    }
+    if (shared & 2u8) != 0 {
+        let v: Vel = w.tables[src_tid].vel_col[src_row]
+        w.tables[dst_tid].vel_col.push(v)
+        swap_remove_vel(mut w.tables[src_tid].vel_col, src_row, last)
+    }
+    if (shared & 4u8) != 0 {
+        let v: Health = w.tables[src_tid].health_col[src_row]
+        w.tables[dst_tid].health_col.push(v)
+        swap_remove_health(mut w.tables[src_tid].health_col, src_row, last)
+    }
+    if (shared & 8u8) != 0 {
+        let v: Armor = w.tables[src_tid].armor_col[src_row]
+        w.tables[dst_tid].armor_col.push(v)
+        swap_remove_armor(mut w.tables[src_tid].armor_col, src_row, last)
+    }
+    if (shared & 16u8) != 0 {
+        let v: Tag = w.tables[src_tid].tag0_col[src_row]
+        w.tables[dst_tid].tag0_col.push(v)
+        swap_remove_tag(mut w.tables[src_tid].tag0_col, src_row, last)
+    }
+    if (shared & 32u8) != 0 {
+        let v: Tag = w.tables[src_tid].tag1_col[src_row]
+        w.tables[dst_tid].tag1_col.push(v)
+        swap_remove_tag(mut w.tables[src_tid].tag1_col, src_row, last)
+    }
+    if (shared & 64u8) != 0 {
+        let v: Tag = w.tables[src_tid].tag2_col[src_row]
+        w.tables[dst_tid].tag2_col.push(v)
+        swap_remove_tag(mut w.tables[src_tid].tag2_col, src_row, last)
+    }
+    if (shared & 128u8) != 0 {
+        let v: Tag = w.tables[src_tid].tag3_col[src_row]
+        w.tables[dst_tid].tag3_col.push(v)
+        swap_remove_tag(mut w.tables[src_tid].tag3_col, src_row, last)
     }
 
-    let rem_cid: i16 = w.move_plans[pid.to_u64()].removed_cid
     if rem_cid >= 0 {
         let rc: u8 = rem_cid.to_u8()
         if rc == CID_POS { swap_remove_pos(mut w.tables[src_tid].pos_col, src_row, last) }
@@ -787,6 +787,41 @@ pub fn World.spawn2_pv(mut w: World, p: Pos, v: Vel) -> u64 {
     e
 }
 
+@overflow(wrap)
+priv fn ArchetypeTable.fill_batch2(mut tbl: ArchetypeTable, count: u64, init_p: Pos, init_v: Vel) {
+    if tbl.len == 0 {
+        tbl.pos_col = Vec.filled<Pos>(count, init_p)
+        tbl.vel_col = Vec.filled<Vel>(count, init_v)
+    } else {
+        tbl.pos_col.reserve(count)
+        tbl.vel_col.reserve(count)
+        for _i in 0..count {
+            tbl.pos_col.push(init_p)
+            tbl.vel_col.push(init_v)
+        }
+    }
+    tbl.len = tbl.len + count
+}
+
+@overflow(wrap)
+priv fn ArchetypeTable.fill_batch3(mut tbl: ArchetypeTable, count: u64, init_p: Pos, init_v: Vel, init_h: Health) {
+    if tbl.len == 0 {
+        tbl.pos_col = Vec.filled<Pos>(count, init_p)
+        tbl.vel_col = Vec.filled<Vel>(count, init_v)
+        tbl.health_col = Vec.filled<Health>(count, init_h)
+    } else {
+        tbl.pos_col.reserve(count)
+        tbl.vel_col.reserve(count)
+        tbl.health_col.reserve(count)
+        for _i in 0..count {
+            tbl.pos_col.push(init_p)
+            tbl.vel_col.push(init_v)
+            tbl.health_col.push(init_h)
+        }
+    }
+    tbl.len = tbl.len + count
+}
+
 pub fn World.spawn_batch2_pv(mut w: World, count: u64, init_p: Pos, init_v: Vel) -> u64 {
     if count == 0 { return 0 }
     let m: ComponentMask = mask_with_bit(mask_single(CID_POS), CID_VEL)
@@ -794,13 +829,7 @@ pub fn World.spawn_batch2_pv(mut w: World, count: u64, init_p: Pos, init_v: Vel)
     let t_idx: u64 = tid.to_u64()
     let start_row: u64 = w.tables[t_idx].len
     w.entities.reserve_fresh_slots(count, tid, start_row.to_u32(), mut w.tables[t_idx].entities)
-    w.tables[t_idx].pos_col.reserve(count)
-    w.tables[t_idx].vel_col.reserve(count)
-    for _i in 0..count {
-        w.tables[t_idx].pos_col.push(init_p)
-        w.tables[t_idx].vel_col.push(init_v)
-    }
-    w.tables[t_idx].len = start_row + count
+    w.tables[t_idx].fill_batch2(count, init_p, init_v)
     start_row
 }
 
@@ -811,15 +840,7 @@ pub fn World.spawn_batch3_pvh(mut w: World, count: u64, init_p: Pos, init_v: Vel
     let t_idx: u64 = tid.to_u64()
     let start_row: u64 = w.tables[t_idx].len
     w.entities.reserve_fresh_slots(count, tid, start_row.to_u32(), mut w.tables[t_idx].entities)
-    w.tables[t_idx].pos_col.reserve(count)
-    w.tables[t_idx].vel_col.reserve(count)
-    w.tables[t_idx].health_col.reserve(count)
-    for _i in 0..count {
-        w.tables[t_idx].pos_col.push(init_p)
-        w.tables[t_idx].vel_col.push(init_v)
-        w.tables[t_idx].health_col.push(init_h)
-    }
-    w.tables[t_idx].len = start_row + count
+    w.tables[t_idx].fill_batch3(count, init_p, init_v, init_h)
     start_row
 }
 
@@ -878,17 +899,21 @@ pub fn SparsePool.upsert<T: Copy>(mut p: SparsePool<T>, e: u64, move val: T) -> 
     let existing: u32 = p.pages[page_idx][page_off]
     if existing != EMPTY_DENSE_ROW {
         let r: u64 = existing.to_u64()
-        p.dense_entities[r] = e
-        p.dense_values[r] = move val
+        let de: [u64] = p.dense_entities.view_of_mut()
+        let dv: [T] = p.dense_values.view_of_mut()
+        de[r] = e
+        dv[r] = move val
         return false
     }
     let row: u64 = p.dense_entities.len()
     p.dense_entities.push(e)
     p.dense_values.push(move val)
-    p.pages[page_idx][page_off] = row.to_u32()
+    let pg: [u32] = p.pages[page_idx].view_of_mut()
+    pg[page_off] = row.to_u32()
     true
 }
 
+@overflow(wrap)
 @inline
 pub fn SparsePool.remove<T: Copy>(mut p: SparsePool<T>, e: u64) -> bool {
     let s: u64 = entity_slot(e).to_u64()
@@ -900,16 +925,20 @@ pub fn SparsePool.remove<T: Copy>(mut p: SparsePool<T>, e: u64) -> bool {
     if raw_row == EMPTY_DENSE_ROW { return false }
     let row: u64 = raw_row.to_u64()
     let n: u64 = p.dense_entities.len()
-    if row >= n || p.dense_entities[row] != e { return false }
+    if row >= n { return false }
+    let de: [u64] = p.dense_entities.view_of_mut()
+    if de[row] != e { return false }
     let last: u64 = n - 1
     if row < last {
-        let moved: u64 = p.dense_entities[last]
-        p.dense_entities[row] = moved
+        let moved: u64 = de[last]
+        de[row] = moved
         p.dense_values.swap(row, last)
         let ms: u64 = entity_slot(moved).to_u64()
-        p.pages[ms >> SPARSE_PAGE_SHIFT][ms & SPARSE_PAGE_MASK] = row.to_u32()
+        let mpg: [u32] = p.pages[ms >> SPARSE_PAGE_SHIFT].view_of_mut()
+        mpg[ms & SPARSE_PAGE_MASK] = row.to_u32()
     }
-    p.pages[page_idx][page_off] = EMPTY_DENSE_ROW
+    let pg: [u32] = p.pages[page_idx].view_of_mut()
+    pg[page_off] = EMPTY_DENSE_ROW
     p.dense_entities.truncate(last)
     p.dense_values.truncate(last)
     true
