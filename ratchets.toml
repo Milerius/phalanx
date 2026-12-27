@@ -1,0 +1,19 @@
+# Phalanx machine-enforced engineering ratchets.
+# Never relax a ceiling to silence a check; fix the code instead.
+
+[code]
+max_source_file_lines = 500
+max_proc_lines = 85
+forbidden_dashes_max = 0
+max_assume_pragmas_in_src = 4
+require_static_contracts = true
+
+[coverage]
+min_line_coverage_pct = 100.0
+min_function_coverage_pct = 100.0
+
+[wasm]
+max_core_wasm_bytes = 65536
+
+[formal]
+manifest_path = "proofs/formal-manifest.toml"

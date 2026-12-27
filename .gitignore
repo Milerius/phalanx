@@ -1,0 +1,15 @@
+nimcache/
+nimcache_*/
+build/
+target/
+*.o
+*.a
+*.out
+*.wasm
+*.profraw
+*.profdata
+coverage/
+benchmarks/vendor/
+benchmarks/build/
+benchmarks/rust_bevy/target/
+.DS_Store

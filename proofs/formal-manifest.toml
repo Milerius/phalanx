@@ -1,0 +1,37 @@
+# Formal verification drift-tracking manifest.
+# Update hashes ONLY after re-verifying Lean 4, TLA+, and staticContracts.
+
+[[covered]]
+file = "src/phalanx/entity.nim"
+sha256_prefix = "b8c1d3030d5a0e3c"
+proofs = "lean:nextGenNonZero,nextGenDistinct + tla:entity_lifecycle"
+
+[[covered]]
+file = "src/phalanx/mask.nim"
+sha256_prefix = "02f5b520a6fa53ba"
+proofs = "lean:maskAddIdempotent,maskCommutative,maskAddRemoveInverse"
+
+[[covered]]
+file = "src/phalanx/sparse.nim"
+sha256_prefix = "44199a4c5e82e73e"
+proofs = "lean:pageIndexRoundTrip + staticContracts"
+
+[[covered]]
+file = "src/phalanx/table.nim"
+sha256_prefix = "f3fc679cefb12ee6"
+proofs = "lean:swapRemoveReducesLen + tla:archetype_migration + staticContracts"
+
+[[covered]]
+file = "src/phalanx/world.nim"
+sha256_prefix = "6c556ac0351a5923"
+proofs = "tla:archetype_migration + staticContracts"
+
+[[covered]]
+file = "src/phalanx/scheduler.nim"
+sha256_prefix = "aabd56e4ce8966f0"
+proofs = "lean:conflictSymmetric + staticContracts"
+
+[[covered]]
+file = "src/phalanx/specs.nim"
+sha256_prefix = "893def78b50ae565"
+proofs = "std/leanspec executable bindings"
