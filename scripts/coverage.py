@@ -69,7 +69,8 @@ def main():
         sys.exit(1)
     mtext = open(manifests[0], "r", encoding="utf-8").read()
     objs = re.findall(r'\(file "([^"]+\.o)"', mtext)
-    run(["clang", "-fprofile-instr-generate", *objs, "-o", out_bin], cwd=COV_DIR)
+    extra_libs = [] if sys.platform == "darwin" else ["-lm", "-lpthread"]
+    run(["clang", "-fprofile-instr-generate", *objs, *extra_libs, "-o", out_bin], cwd=COV_DIR)
 
     profraw = os.path.join(COV_DIR, "all.profraw")
     env = os.environ.copy()

@@ -56,9 +56,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/nimony-toolchain
-          key: nimony-${{ runner.os }}-${{ env.NIMONY_REF }}-v2
+          key: nimony-${{ runner.os }}-${{ env.NIMONY_REF }}-v3
 
-      - name: Build Nimony toolchain (bootstrap Nim + hastur)
+      - name: Build Nimony toolchain (bootstrap Nim + hastur + jorogumo)
         if: steps.cache-nimony.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -79,7 +79,7 @@ jobs:
           cp -a /tmp/nim-src/lib/packages/docutils/. /tmp/nim/lib/packages/docutils/
           export PATH="/tmp/nim/bin:$PATH"
 
-          # 3. Clone pinned Nimony and build all tools via hastur
+          # 3. Clone pinned Nimony and build all tools + jorogumo (WASM32 backend)
           git clone https://github.com/nim-lang/nimony.git /tmp/nimony-toolchain
           cd /tmp/nimony-toolchain
           git checkout "${{ env.NIMONY_REF }}"
@@ -87,9 +87,11 @@ jobs:
           mkdir -p /tmp/nim/dist
           ln -sf /tmp/nimony-toolchain /tmp/nim/dist/nimony
           nim c -r src/hastur/hastur --release build all
+          nim c -d:release -o:bin/jorogumo src/jorogumo/jorogumo.nim
 
       - name: Run full Phalanx zero-bug gate (`just check`)
         env:
           NIMONY: /tmp/nimony-toolchain/bin/nimony
         run: |
+          export PATH="/tmp/nimony-toolchain/bin:$PATH"
           just check
