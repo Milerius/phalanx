@@ -1,0 +1,285 @@
+namespace phalanx
+
+// Exact 1:1 7-benchmark suite for Phalanx-Blood matching `benchmarks/phalanx_bench.nim`.
+// Prints CSV: `bench_name,best_ns,checksum`.
+
+priv const REPS: u64 = 5
+
+@derive(Copy)
+priv struct BenchRes {
+    priv ns: u64
+    priv chk: i64
+}
+
+priv fn bench_spawn_batch() -> BenchRes {
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _r in 0..REPS {
+        let t0: u64 = std.perf.now_ns()
+        let w = World.new()
+        let _start = w.spawn_batch2_pv(
+            100_000,
+            Pos { x: 1.0f32, y: 2.0f32, z: 3.0f32, pad: 0.0f32 },
+            Vel { vx: 0.25f32, vy: 0.5f32, vz: 0.75f32, pad: 0.0f32 },
+        )
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best { best = dt }
+        chk = w.entity_count().to_i64()
+    }
+    BenchRes { ns: best, chk }
+}
+
+@inline
+priv fn step_iter2(mut t: ArchetypeTable) {
+    let n: u64 = t.len
+    for i in 0..n {
+        let p: Pos = t.pos_col[i]
+        let v: Vel = t.vel_col[i]
+        t.pos_col[i] = Pos { x: p.x + v.vx, y: p.y + v.vy, z: p.z + v.vz, pad: p.pad }
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn step_iter3(mut t: ArchetypeTable) {
+    let n: u64 = t.len
+    for i in 0..n {
+        let p: Pos = t.pos_col[i]
+        let v: Vel = t.vel_col[i]
+        let h: Health = t.health_col[i]
+        t.pos_col[i] = Pos { x: p.x + v.vx, y: p.y + v.vy, z: p.z + v.vz, pad: p.pad }
+        t.health_col[i] = Health { hp: h.hp + 1, max_hp: h.max_hp }
+    }
+}
+
+priv fn bench_iter2() -> BenchRes {
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _r in 0..REPS {
+        let w = World.new()
+        let _s = w.spawn_batch2_pv(
+            100_000,
+            Pos { x: 1.0f32, y: 2.0f32, z: 3.0f32, pad: 0.0f32 },
+            Vel { vx: 0.25f32, vy: 0.5f32, vz: 0.75f32, pad: 0.0f32 },
+        )
+        let q = QueryPlan.new(mask_with_bit(mask_single(CID_POS), CID_VEL), mask_empty())
+        q.sync(w)
+        let t0: u64 = std.perf.now_ns()
+        for _tick in 0..50u64 {
+            q.sync(w)
+            for mi in 0..q.matches.len() {
+                let tid: u64 = q.matches[mi].to_u64()
+                if w.tables[tid].len > 0 {
+                    step_iter2(mut w.tables[tid])
+                }
+            }
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best { best = dt }
+        let sum: f64 = 0.0
+        for mi in 0..q.matches.len() {
+            let tid: u64 = q.matches[mi].to_u64()
+            let n: u64 = w.tables[tid].len
+            for i in 0..n {
+                let p: Pos = w.tables[tid].pos_col[i]
+                sum += p.x.to_f64() + p.y.to_f64() + p.z.to_f64()
+            }
+        }
+        chk = (sum * 4.0).to_i64()
+    }
+    BenchRes { ns: best, chk }
+}
+
+priv fn bench_iter3() -> BenchRes {
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _r in 0..REPS {
+        let w = World.new()
+        let _s = w.spawn_batch3_pvh(
+            100_000,
+            Pos { x: 1.0f32, y: 2.0f32, z: 3.0f32, pad: 0.0f32 },
+            Vel { vx: 0.25f32, vy: 0.5f32, vz: 0.75f32, pad: 0.0f32 },
+            Health { hp: 100, max_hp: 100 },
+        )
+        let q = QueryPlan.new(mask_with_bit(mask_with_bit(mask_single(CID_POS), CID_VEL), CID_HEALTH), mask_empty())
+        q.sync(w)
+        let t0: u64 = std.perf.now_ns()
+        for _tick in 0..50u64 {
+            q.sync(w)
+            for mi in 0..q.matches.len() {
+                let tid: u64 = q.matches[mi].to_u64()
+                if w.tables[tid].len > 0 {
+                    step_iter3(mut w.tables[tid])
+                }
+            }
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best { best = dt }
+        let sum_hp: i64 = 0
+        for mi in 0..q.matches.len() {
+            let tid: u64 = q.matches[mi].to_u64()
+            let n: u64 = w.tables[tid].len
+            for i in 0..n {
+                sum_hp += w.tables[tid].health_col[i].hp.to_i64()
+            }
+        }
+        chk = sum_hp
+    }
+    BenchRes { ns: best, chk }
+}
+
+priv fn bench_iter_frag16() -> BenchRes {
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _r in 0..REPS {
+        let w = World.new()
+        for combo in 0..16u64 {
+            for _k in 0..6250u64 {
+                let e = w.spawn2_pv(
+                    Pos { x: 1.0f32, y: 2.0f32, z: 3.0f32, pad: 0.0f32 },
+                    Vel { vx: 0.25f32, vy: 0.5f32, vz: 0.75f32, pad: 0.0f32 },
+                )
+                if (combo & 1) != 0 { let _ok = w.set_tag(e, CID_TAG0, Tag { d: 1 }) }
+                if (combo & 2) != 0 { let _ok = w.set_tag(e, CID_TAG1, Tag { d: 1 }) }
+                if (combo & 4) != 0 { let _ok = w.set_tag(e, CID_TAG2, Tag { d: 1 }) }
+                if (combo & 8) != 0 { let _ok = w.set_tag(e, CID_TAG3, Tag { d: 1 }) }
+            }
+        }
+        let q = QueryPlan.new(mask_with_bit(mask_single(CID_POS), CID_VEL), mask_empty())
+        q.sync(w)
+        let t0: u64 = std.perf.now_ns()
+        for _tick in 0..50u64 {
+            q.sync(w)
+            for mi in 0..q.matches.len() {
+                let tid: u64 = q.matches[mi].to_u64()
+                if w.tables[tid].len > 0 {
+                    step_iter2(mut w.tables[tid])
+                }
+            }
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best { best = dt }
+        let sum: f64 = 0.0
+        for mi in 0..q.matches.len() {
+            let tid: u64 = q.matches[mi].to_u64()
+            let n: u64 = w.tables[tid].len
+            for i in 0..n {
+                let p: Pos = w.tables[tid].pos_col[i]
+                sum += p.x.to_f64() + p.y.to_f64() + p.z.to_f64()
+            }
+        }
+        chk = (sum * 4.0).to_i64()
+    }
+    BenchRes { ns: best, chk }
+}
+
+priv fn bench_sparse_churn() -> BenchRes {
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _r in 0..REPS {
+        let w = World.new()
+        let ents: Vec<u64> = Vec.with_capacity<u64>(50_000)
+        for _i in 0..50_000u64 { ents.push(w.spawn()) }
+        let sp = SparsePool.new<Status>()
+        let t0: u64 = std.perf.now_ns()
+        for i in 0..50_000u64 {
+            let _ok = sp.upsert(ents[i], Status { code: (i & 7).to_i32(), ticks: 10 })
+        }
+        let acc: i64 = 0
+        for i in 0..sp.dense_values.len() {
+            acc += sp.dense_values[i].ticks.to_i64()
+        }
+        for i in 0..50_000u64 {
+            let _ok = sp.remove(ents[i])
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best { best = dt }
+        chk = acc + sp.len().to_i64()
+    }
+    BenchRes { ns: best, chk }
+}
+
+priv fn bench_table_add_remove() -> BenchRes {
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _r in 0..REPS {
+        let w = World.new()
+        let ents: Vec<u64> = Vec.with_capacity<u64>(20_000)
+        for _i in 0..20_000u64 {
+            ents.push(w.spawn2_pv(
+                Pos { x: 1.0f32, y: 2.0f32, z: 3.0f32, pad: 0.0f32 },
+                Vel { vx: 0.25f32, vy: 0.5f32, vz: 0.75f32, pad: 0.0f32 },
+            ))
+        }
+        let t0: u64 = std.perf.now_ns()
+        for i in 0..20_000u64 {
+            let _ok = w.set_armor(ents[i], Armor { val: i.to_u32() })
+        }
+        for i in 0..20_000u64 {
+            let _ok = w.remove_component(ents[i], CID_ARMOR)
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best { best = dt }
+        chk = w.entity_count().to_i64()
+    }
+    BenchRes { ns: best, chk }
+}
+
+@overflow(wrap)
+priv fn bench_events() -> BenchRes {
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _r in 0..REPS {
+        let ch = EventChannel.new<DamageEvent>()
+        let cur = EventCursor.new()
+        let sum: i64 = 0
+        let t0: u64 = std.perf.now_ns()
+        for _frame in 0..10u64 {
+            for i in 0..100_000u64 {
+                ch.send(DamageEvent { src: i.to_u32(), amount: ((i & 15) + 1).to_i32() })
+            }
+            ch.advance_cursor(mut cur)
+            if ch.active == 0 {
+                let prev_len: u64 = ch.buf1.len()
+                for i in cur.prev_read..prev_len { sum += ch.buf1[i].amount.to_i64() }
+                cur.prev_read = prev_len
+                let curr_len: u64 = ch.buf0.len()
+                for i in cur.curr_read..curr_len { sum += ch.buf0[i].amount.to_i64() }
+                cur.curr_read = curr_len
+            } else {
+                let prev_len: u64 = ch.buf0.len()
+                for i in cur.prev_read..prev_len { sum += ch.buf0[i].amount.to_i64() }
+                cur.prev_read = prev_len
+                let curr_len: u64 = ch.buf1.len()
+                for i in cur.curr_read..curr_len { sum += ch.buf1[i].amount.to_i64() }
+                cur.curr_read = curr_len
+            }
+            ch.swap()
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best { best = dt }
+        chk = sum
+    }
+    BenchRes { ns: best, chk }
+}
+
+priv fn push_row(mut out: str, name: str, r: BenchRes) {
+    out.push(name)
+    out.push(",")
+    std.text.push_u64(mut out, r.ns)
+    out.push(",")
+    std.text.push_i64(mut out, r.chk)
+    out.push("\n")
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: str = ""
+    push_row(mut out, "spawn_batch_100k", bench_spawn_batch())
+    push_row(mut out, "iter2_100k_x50", bench_iter2())
+    push_row(mut out, "iter3_100k_x50", bench_iter3())
+    push_row(mut out, "iter_frag16_100k_x50", bench_iter_frag16())
+    push_row(mut out, "churn_sparse_50k", bench_sparse_churn())
+    push_row(mut out, "add_remove_table_20k", bench_table_add_remove())
+    push_row(mut out, "events_100k_x10", bench_events())
+    std.sys.Stdio.write_out(out)?
+}

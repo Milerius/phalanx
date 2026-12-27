@@ -13,4 +13,6 @@ coverage/
 benchmarks/vendor/
 benchmarks/build/
 benchmarks/rust_bevy/target/
+ports/blood/.blood/
+out/
 .DS_Store

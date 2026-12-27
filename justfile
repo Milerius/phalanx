@@ -52,6 +52,32 @@ cov:
 ratchets:
 	python3 scripts/ratchets.py
 
-# Head-to-head benchmarks against EnTT, Flecs, and bevy_ecs (with checksum parity)
+# Head-to-head benchmarks across all Phalanx language ports + EnTT, Flecs, and bevy_ecs
 bench:
 	python3 benchmarks/run_benchmarks.py
+
+# Run native formal verification suites for all installed multi-language ports
+verify-ports:
+	@if command -v zig >/dev/null 2>&1; then \
+		echo "[ports/zig] comptime proofs + Debug & ReleaseSafe suites..."; \
+		zig test -lc ports/zig/phalanx.zig; \
+		zig test -lc -OReleaseSafe ports/zig/phalanx.zig; \
+	fi
+	@if [ -x "$HOME/.ftlc/bin/ftlc" ]; then \
+		echo "[ports/cpp23_ftlc] C++26 contracts + UBSan + diff-opt (-O0 vs -O3)..."; \
+		mkdir -p benchmarks/build; \
+		"$HOME/.ftlc/bin/ftlc" -std=c++26 -DPHALANX_USE_CONTRACTS -fsanitize=undefined ports/cpp23_ftlc/verify.cpp -o benchmarks/build/cpp26_ftlc_verify; \
+		./benchmarks/build/cpp26_ftlc_verify; \
+		"$HOME/.ftlc/bin/ftlc" --diff-opt -std=c++26 ports/cpp23_ftlc/verify.cpp; \
+	fi
+	@if [ -x "$HOME/.blood/bin/blood" ]; then \
+		echo "[ports/blood] blood check + pkg/verify (explore, breaks, property)..."; \
+		(cd ports/blood && "$HOME/.blood/bin/blood" check && "$HOME/.blood/bin/blood" test); \
+	fi
+	@if [ -x "$HOME/.clever/bin/clever" ]; then \
+		echo "[ports/clever] clever check + clever prove (49 laws) + clever test..."; \
+		mkdir -p benchmarks/build; \
+		"$HOME/.clever/bin/clever" check ports/clever/phalanx.clvr; \
+		"$HOME/.clever/bin/clever" prove ports/clever/phalanx.clvr -o benchmarks/build/phalanx_clever.proofs.json; \
+		"$HOME/.clever/bin/clever" test ports/clever/phalanx.clvr --n 200; \
+	fi

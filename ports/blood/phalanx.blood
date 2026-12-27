@@ -1,0 +1,1022 @@
+namespace phalanx
+
+// Phalanx 1:1 Dual-Storage Hybrid ECS in Blood (v0.0.25).
+//
+// Zero-RC contiguous SoA storage with:
+//   - 64-bit generational EntityId (slot: u32, gen: u32; gen 0 = NULL_ENTITY)
+//   - 16-byte EntityRecord + intrusive freelist (EntityDir)
+//   - 256-bit ComponentMask (4 x u64) + open-addressed archetype lookup
+//   - SoA ArchetypeTable + O(1) transition edges + cached MovePlan fused migration
+//   - Lazily paged 4096-slot SparsePool<T> with O(1) swap-remove bijection
+//   - Epoch-cached QueryPlan
+//   - Double-buffered EventChannel<E> + EventCursor + SignalBus<E>
+//   - Static contracts (requires / ensures) + pkg/verify formal proofs in verify_tests.blood
+
+pub const MAX_COMPONENTS: u64 = 256
+pub const INVALID_SLOT: u32 = 0xFFFF_FFFF
+pub const INVALID_TABLE: u32 = 0xFFFF_FFFF
+pub const NO_COLUMN: i16 = -1
+pub const NO_EDGE: i32 = -1
+pub const SPARSE_PAGE_SHIFT: u64 = 12
+pub const SPARSE_PAGE_SIZE: u64 = 4096
+pub const SPARSE_PAGE_MASK: u64 = 4095
+pub const EMPTY_DENSE_ROW: u32 = 0xFFFF_FFFF
+pub const HASH_EMPTY: i32 = -1
+pub const INITIAL_HASH_CAP: u64 = 64
+pub const NULL_ENTITY: u64 = 0
+
+pub const CID_POS: u8 = 0
+pub const CID_VEL: u8 = 1
+pub const CID_HEALTH: u8 = 2
+pub const CID_ARMOR: u8 = 3
+pub const CID_TAG0: u8 = 4
+pub const CID_TAG1: u8 = 5
+pub const CID_TAG2: u8 = 6
+pub const CID_TAG3: u8 = 7
+
+// ---------------------------------------------------------------------------
+// Component POD types (exact byte layout parity with Nimony/Zig/C++)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct Pos {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub pad: f32
+}
+
+@derive(Copy, Eq)
+pub struct Vel {
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub pad: f32
+}
+
+@derive(Copy, Eq)
+pub struct Health {
+    pub hp: i32
+    pub max_hp: i32
+}
+
+@derive(Copy, Eq)
+pub struct Armor {
+    pub val: u32
+}
+
+@derive(Copy, Eq)
+pub struct Status {
+    pub code: i32
+    pub ticks: i32
+}
+
+@derive(Copy, Eq)
+pub struct Tag {
+    pub d: u8
+}
+
+@derive(Copy, Eq)
+pub struct DamageEvent {
+    pub src: u32
+    pub amount: i32
+}
+
+// ---------------------------------------------------------------------------
+// 256-bit ComponentMask
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub struct ComponentMask {
+    pub w0: u64
+    pub w1: u64
+    pub w2: u64
+    pub w3: u64
+}
+
+@inline
+pub fn mask_empty() -> ComponentMask {
+    ComponentMask { w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+@inline
+pub fn mask_with_bit(m: ComponentMask, cid: u8) -> ComponentMask {
+    let c: u64 = cid.to_u64()
+    let limb: u64 = c >> 6
+    let bit: u64 = 1u64 << (c & 63)
+    if limb == 0 {
+        ComponentMask { w0: m.w0 | bit, w1: m.w1, w2: m.w2, w3: m.w3 }
+    } else if limb == 1 {
+        ComponentMask { w0: m.w0, w1: m.w1 | bit, w2: m.w2, w3: m.w3 }
+    } else if limb == 2 {
+        ComponentMask { w0: m.w0, w1: m.w1, w2: m.w2 | bit, w3: m.w3 }
+    } else {
+        ComponentMask { w0: m.w0, w1: m.w1, w2: m.w2, w3: m.w3 | bit }
+    }
+}
+
+@inline
+pub fn mask_without_bit(m: ComponentMask, cid: u8) -> ComponentMask {
+    let c: u64 = cid.to_u64()
+    let limb: u64 = c >> 6
+    let keep: u64 = ~(1u64 << (c & 63))
+    if limb == 0 {
+        ComponentMask { w0: m.w0 & keep, w1: m.w1, w2: m.w2, w3: m.w3 }
+    } else if limb == 1 {
+        ComponentMask { w0: m.w0, w1: m.w1 & keep, w2: m.w2, w3: m.w3 }
+    } else if limb == 2 {
+        ComponentMask { w0: m.w0, w1: m.w1, w2: m.w2 & keep, w3: m.w3 }
+    } else {
+        ComponentMask { w0: m.w0, w1: m.w1, w2: m.w2, w3: m.w3 & keep }
+    }
+}
+
+@inline
+pub fn mask_single(cid: u8) -> ComponentMask {
+    mask_with_bit(mask_empty(), cid)
+}
+
+@inline
+pub fn mask_has_bit(m: ComponentMask, cid: u8) -> bool {
+    let c: u64 = cid.to_u64()
+    let limb: u64 = c >> 6
+    let bit: u64 = 1u64 << (c & 63)
+    let word: u64 = if limb == 0 { m.w0 } else if limb == 1 { m.w1 } else if limb == 2 { m.w2 } else { m.w3 }
+    (word & bit) != 0
+}
+
+@inline
+pub fn mask_contains_all(m: ComponentMask, req: ComponentMask) -> bool {
+    ((m.w0 & req.w0) == req.w0) &&
+    ((m.w1 & req.w1) == req.w1) &&
+    ((m.w2 & req.w2) == req.w2) &&
+    ((m.w3 & req.w3) == req.w3)
+}
+
+@inline
+pub fn mask_contains_none(m: ComponentMask, excl: ComponentMask) -> bool {
+    ((m.w0 & excl.w0) | (m.w1 & excl.w1) | (m.w2 & excl.w2) | (m.w3 & excl.w3)) == 0
+}
+
+@inline
+pub fn mask_popcount(m: ComponentMask) -> u64 {
+    std.u64.popcount(m.w0) + std.u64.popcount(m.w1) + std.u64.popcount(m.w2) + std.u64.popcount(m.w3)
+}
+
+@overflow(wrap)
+@inline
+priv fn mix_word(w: u64) -> u64 {
+    let x: u64 = w + 0x9E37_79B9_7F4A_7C15u64
+    let y: u64 = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    let z: u64 = (y ^ (y >> 27)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+@inline
+pub fn mask_hash(m: ComponentMask) -> u64 {
+    let h0: u64 = (0x9E37_79B9_7F4A_7C15u64 ^ mix_word(m.w0)) * 0x1000_0000_01B3u64
+    let h1: u64 = (h0 ^ mix_word(m.w1)) * 0x1000_0000_01B3u64
+    let h2: u64 = (h1 ^ mix_word(m.w2)) * 0x1000_0000_01B3u64
+    (h2 ^ mix_word(m.w3)) * 0x1000_0000_01B3u64
+}
+
+// ---------------------------------------------------------------------------
+// Generational EntityId & 16-byte EntityRecord + EntityDir
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn make_entity(slot: u32, gen: u32) -> u64
+    requires gen != 0
+    ensures { r => r != NULL_ENTITY }
+{
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+@inline
+pub fn entity_slot(e: u64) -> u32 {
+    (e & 0xFFFF_FFFFu64).to_u32()
+}
+
+@inline
+pub fn entity_gen(e: u64) -> u32 {
+    (e >> 32).to_u32()
+}
+
+@overflow(wrap)
+@inline
+pub fn next_generation(g: u32) -> u32
+    ensures { r => r != 0 }
+{
+    let bumped: u32 = g + 1
+    if bumped == 0 { 1 } else { bumped }
+}
+
+@derive(Copy, Eq)
+pub struct EntityRecord {
+    pub table_id: u32
+    pub row: u32
+    pub gen: u32
+    pub next_free: u32
+}
+
+pub struct EntityDir {
+    pub records: Vec<EntityRecord>
+    pub free_head: u32
+    pub free_count: u64
+    pub alive_count: u64
+}
+
+pub fn EntityDir.new() -> EntityDir {
+    EntityDir {
+        records: [],
+        free_head: INVALID_SLOT,
+        free_count: 0,
+        alive_count: 0,
+    }
+}
+
+@inline
+pub fn EntityDir.is_alive(d: EntityDir, e: u64) -> bool {
+    let g: u32 = entity_gen(e)
+    if g == 0 { return false }
+    let s: u64 = entity_slot(e).to_u64()
+    if s >= d.records.len() { return false }
+    let rec: EntityRecord = d.records[s]
+    rec.gen == g && rec.table_id != INVALID_TABLE
+}
+
+@inline
+pub fn EntityDir.alloc_entity(mut d: EntityDir, table_id: u32, row: u32) -> u64 {
+    if d.free_head != INVALID_SLOT {
+        let s: u64 = d.free_head.to_u64()
+        let old_rec: EntityRecord = d.records[s]
+        d.records[s] = EntityRecord {
+            table_id,
+            row,
+            gen: old_rec.gen,
+            next_free: INVALID_SLOT,
+        }
+        d.free_head = old_rec.next_free
+        d.free_count -= 1
+        d.alive_count += 1
+        return make_entity(s.to_u32(), old_rec.gen)
+    }
+    let s: u32 = d.records.len().to_u32()
+    d.records.push(EntityRecord {
+        table_id,
+        row,
+        gen: 1,
+        next_free: INVALID_SLOT,
+    })
+    d.alive_count += 1
+    make_entity(s, 1)
+}
+
+@overflow(wrap)
+pub fn EntityDir.reserve_fresh_slots(
+    mut d: EntityDir,
+    count: u64,
+    table_id: u32,
+    start_row: u32,
+    mut out_ids: Vec<u64>,
+) {
+    out_ids.reserve(count)
+    let written: u64 = 0
+    while written < count && d.free_head != INVALID_SLOT {
+        let s: u64 = d.free_head.to_u64()
+        let old_rec: EntityRecord = d.records[s]
+        d.records[s] = EntityRecord {
+            table_id,
+            row: start_row + written.to_u32(),
+            gen: old_rec.gen,
+            next_free: INVALID_SLOT,
+        }
+        d.free_head = old_rec.next_free
+        d.free_count -= 1
+        out_ids.push(make_entity(s.to_u32(), old_rec.gen))
+        written += 1
+    }
+    let rem: u64 = count - written
+    if rem > 0 {
+        let base: u64 = d.records.len()
+        d.records.reserve(rem)
+        for k in 0..rem {
+            let idx: u32 = (base + k).to_u32()
+            d.records.push(EntityRecord {
+                table_id,
+                row: start_row + (written + k).to_u32(),
+                gen: 1,
+                next_free: INVALID_SLOT,
+            })
+            out_ids.push(make_entity(idx, 1))
+        }
+    }
+    d.alive_count += count
+}
+
+@inline
+pub fn EntityDir.free_entity(mut d: EntityDir, e: u64) -> bool {
+    let g: u32 = entity_gen(e)
+    if g == 0 { return false }
+    let s: u64 = entity_slot(e).to_u64()
+    if s >= d.records.len() { return false }
+    let old_rec: EntityRecord = d.records[s]
+    if old_rec.gen != g || old_rec.table_id == INVALID_TABLE { return false }
+    d.records[s] = EntityRecord {
+        table_id: INVALID_TABLE,
+        row: 0,
+        gen: next_generation(g),
+        next_free: d.free_head,
+    }
+    d.free_head = s.to_u32()
+    d.free_count += 1
+    d.alive_count -= 1
+    true
+}
+
+@inline
+pub fn EntityDir.set_location(mut d: EntityDir, e: u64, table_id: u32, row: u32) {
+    let s: u64 = entity_slot(e).to_u64()
+    if s < d.records.len() {
+        let cur: EntityRecord = d.records[s]
+        d.records[s] = EntityRecord { table_id, row, gen: cur.gen, next_free: cur.next_free }
+    }
+}
+
+@inline
+pub fn EntityDir.set_row_only(mut d: EntityDir, e: u64, row: u32) {
+    let s: u64 = entity_slot(e).to_u64()
+    if s < d.records.len() {
+        let cur: EntityRecord = d.records[s]
+        d.records[s] = EntityRecord { table_id: cur.table_id, row, gen: cur.gen, next_free: cur.next_free }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct EntityLoc {
+    pub tid: u32
+    pub row: u32
+}
+
+@inline
+pub fn EntityDir.get_location(d: EntityDir, e: u64) -> Option<EntityLoc> {
+    let g: u32 = entity_gen(e)
+    if g == 0 { return .None }
+    let s: u64 = entity_slot(e).to_u64()
+    if s >= d.records.len() { return .None }
+    let rec: EntityRecord = d.records[s]
+    if rec.gen != g || rec.table_id == INVALID_TABLE { return .None }
+    .Some(EntityLoc { tid: rec.table_id, row: rec.row })
+}
+
+// ---------------------------------------------------------------------------
+// SoA ArchetypeTable + Cached MovePlan
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct ColCopyOp {
+    pub cid: u8
+}
+
+pub struct MovePlan {
+    pub dst_tid: i32
+    pub shared_cids: Vec<u8>
+    pub added_cid: i16
+    pub removed_cid: i16
+}
+
+pub struct ArchetypeTable {
+    pub id: u32
+    pub mask: ComponentMask
+    pub len: u64
+    pub entities: Vec<u64>
+    pub pos_col: Vec<Pos>
+    pub vel_col: Vec<Vel>
+    pub health_col: Vec<Health>
+    pub armor_col: Vec<Armor>
+    pub tag0_col: Vec<Tag>
+    pub tag1_col: Vec<Tag>
+    pub tag2_col: Vec<Tag>
+    pub tag3_col: Vec<Tag>
+    pub add_edges: Vec<i32>
+    pub remove_edges: Vec<i32>
+}
+
+pub fn ArchetypeTable.new(id: u32, mask: ComponentMask) -> ArchetypeTable {
+    ArchetypeTable {
+        id,
+        mask,
+        len: 0,
+        entities: [],
+        pos_col: [],
+        vel_col: [],
+        health_col: [],
+        armor_col: [],
+        tag0_col: [],
+        tag1_col: [],
+        tag2_col: [],
+        tag3_col: [],
+        add_edges: Vec.filled<i32>(MAX_COMPONENTS, NO_EDGE),
+        remove_edges: Vec.filled<i32>(MAX_COMPONENTS, NO_EDGE),
+    }
+}
+
+priv fn build_move_plan(src_mask: ComponentMask, dst_mask: ComponentMask, dst_tid: i32, added_cid: i16, removed_cid: i16) -> MovePlan {
+    let shared: Vec<u8> = []
+    for cid_u64 in 0..8u64 {
+        let cid: u8 = cid_u64.to_u8()
+        if mask_has_bit(src_mask, cid) && mask_has_bit(dst_mask, cid) {
+            shared.push(cid)
+        }
+    }
+    MovePlan {
+        dst_tid,
+        shared_cids: shared,
+        added_cid,
+        removed_cid,
+    }
+}
+
+@inline
+priv fn swap_remove_pos(mut v: Vec<Pos>, row: u64, last: u64) {
+    if row < last { v[row] = v[last] }
+    v.truncate(last)
+}
+
+@inline
+priv fn swap_remove_vel(mut v: Vec<Vel>, row: u64, last: u64) {
+    if row < last { v[row] = v[last] }
+    v.truncate(last)
+}
+
+@inline
+priv fn swap_remove_health(mut v: Vec<Health>, row: u64, last: u64) {
+    if row < last { v[row] = v[last] }
+    v.truncate(last)
+}
+
+@inline
+priv fn swap_remove_armor(mut v: Vec<Armor>, row: u64, last: u64) {
+    if row < last { v[row] = v[last] }
+    v.truncate(last)
+}
+
+@inline
+priv fn swap_remove_tag(mut v: Vec<Tag>, row: u64, last: u64) {
+    if row < last { v[row] = v[last] }
+    v.truncate(last)
+}
+
+pub fn ArchetypeTable.swap_remove_row(mut t: ArchetypeTable, row: u64) -> u64 {
+    let last: u64 = t.len - 1
+    let moved: u64 = NULL_ENTITY
+    if row < last {
+        moved = t.entities[last]
+        t.entities[row] = moved
+    }
+    t.entities.truncate(last)
+    if mask_has_bit(t.mask, CID_POS) { swap_remove_pos(mut t.pos_col, row, last) }
+    if mask_has_bit(t.mask, CID_VEL) { swap_remove_vel(mut t.vel_col, row, last) }
+    if mask_has_bit(t.mask, CID_HEALTH) { swap_remove_health(mut t.health_col, row, last) }
+    if mask_has_bit(t.mask, CID_ARMOR) { swap_remove_armor(mut t.armor_col, row, last) }
+    if mask_has_bit(t.mask, CID_TAG0) { swap_remove_tag(mut t.tag0_col, row, last) }
+    if mask_has_bit(t.mask, CID_TAG1) { swap_remove_tag(mut t.tag1_col, row, last) }
+    if mask_has_bit(t.mask, CID_TAG2) { swap_remove_tag(mut t.tag2_col, row, last) }
+    if mask_has_bit(t.mask, CID_TAG3) { swap_remove_tag(mut t.tag3_col, row, last) }
+    t.len = last
+    moved
+}
+
+// ---------------------------------------------------------------------------
+// World
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct HashEntry {
+    pub hash: u64
+    pub table_id: i32
+}
+
+pub struct World {
+    pub entities: EntityDir
+    pub tables: Vec<ArchetypeTable>
+    pub move_plans: Vec<MovePlan>
+    pub archetype_epoch: u32
+    pub hash_slots: Vec<HashEntry>
+    pub hash_mask: u64
+    pub hash_count: u64
+}
+
+@overflow(wrap)
+priv fn hash_insert(mut slots: Vec<HashEntry>, mask: u64, h: u64, tid: i32) {
+    let n: u64 = slots.len()
+    let idx: u64 = h & mask
+    for _step in 0..n {
+        if slots[idx].table_id == HASH_EMPTY {
+            slots[idx] = HashEntry { hash: h, table_id: tid }
+            return
+        }
+        idx = (idx + 1) & mask
+    }
+}
+
+@cold
+priv fn World.rehash_tables(mut w: World) {
+    let old_cap: u64 = w.hash_slots.len()
+    let new_cap: u64 = if old_cap < INITIAL_HASH_CAP { INITIAL_HASH_CAP } else { old_cap << 1 }
+    let fresh: Vec<HashEntry> = Vec.filled<HashEntry>(new_cap, HashEntry { hash: 0, table_id: HASH_EMPTY })
+    let new_mask: u64 = new_cap - 1
+    for i in 0..w.tables.len() {
+        let h: u64 = mask_hash(w.tables[i].mask)
+        hash_insert(mut fresh, new_mask, h, i.to_i32())
+    }
+    w.hash_slots = fresh
+    w.hash_mask = new_mask
+    w.hash_count = w.tables.len()
+}
+
+@overflow(wrap)
+@inline
+pub fn World.find_table(w: World, m: ComponentMask) -> i32 {
+    let n: u64 = w.hash_slots.len()
+    if n == 0 || w.tables.len() == 0 { return NO_EDGE }
+    let h: u64 = mask_hash(m)
+    let idx: u64 = h & w.hash_mask
+    for _step in 0..n {
+        let entry: HashEntry = w.hash_slots[idx]
+        if entry.table_id == HASH_EMPTY { return NO_EDGE }
+        if entry.hash == h && w.tables[entry.table_id.to_u64()].mask == m {
+            return entry.table_id
+        }
+        idx = (idx + 1) & w.hash_mask
+    }
+    NO_EDGE
+}
+
+@overflow(wrap)
+pub fn World.get_or_create_table(mut w: World, m: ComponentMask) -> u32 {
+    let found: i32 = w.find_table(m)
+    if found >= 0 { return found.to_u32() }
+    let tid: u32 = w.tables.len().to_u32()
+    w.tables.push(ArchetypeTable.new(tid, m))
+    if (w.hash_count + 1) * 2 >= w.hash_slots.len() {
+        w.rehash_tables()
+    } else {
+        hash_insert(mut w.hash_slots, w.hash_mask, mask_hash(m), tid.to_i32())
+        w.hash_count += 1
+    }
+    w.archetype_epoch = w.archetype_epoch + 1
+    tid
+}
+
+pub fn World.new() -> World {
+    let w: World = World {
+        entities: EntityDir.new(),
+        tables: [],
+        move_plans: [],
+        archetype_epoch: 1,
+        hash_slots: Vec.filled<HashEntry>(INITIAL_HASH_CAP, HashEntry { hash: 0, table_id: HASH_EMPTY }),
+        hash_mask: INITIAL_HASH_CAP - 1,
+        hash_count: 0,
+    }
+    let _t0: u32 = w.get_or_create_table(mask_empty())
+    w
+}
+
+@inline
+pub fn World.entity_count(w: World) -> u64 {
+    w.entities.alive_count
+}
+
+@inline
+pub fn World.spawn(mut w: World) -> u64 {
+    let row: u32 = w.tables[0].len.to_u32()
+    let e: u64 = w.entities.alloc_entity(0, row)
+    w.tables[0].entities.push(e)
+    w.tables[0].len += 1
+    e
+}
+
+pub fn World.despawn(mut w: World, e: u64) -> bool {
+    let .Some(loc) = w.entities.get_location(e) else { return false }
+    let moved: u64 = w.tables[loc.tid.to_u64()].swap_remove_row(loc.row.to_u64())
+    if moved != NULL_ENTITY {
+        w.entities.set_location(moved, loc.tid, loc.row)
+    }
+    w.entities.free_entity(e)
+}
+
+@cold
+priv fn World.create_add_plan(mut w: World, src_tid: u64, cid: u8) -> i32 {
+    let src_mask: ComponentMask = w.tables[src_tid].mask
+    let dst_mask: ComponentMask = mask_with_bit(src_mask, cid)
+    let dst_tid: u64 = w.get_or_create_table(dst_mask).to_u64()
+    let add_plan: MovePlan = build_move_plan(src_mask, dst_mask, dst_tid.to_i32(), cid.to_i16(), -1)
+    let need_rev: bool = w.tables[dst_tid].remove_edges[cid.to_u64()] == NO_EDGE
+    let rem_plan: MovePlan = build_move_plan(dst_mask, src_mask, src_tid.to_i32(), -1, cid.to_i16())
+    let add_pid: i32 = w.move_plans.len().to_i32()
+    w.move_plans.push(move add_plan)
+    w.tables[src_tid].add_edges[cid.to_u64()] = add_pid
+    if need_rev {
+        let rem_pid: i32 = w.move_plans.len().to_i32()
+        w.move_plans.push(move rem_plan)
+        w.tables[dst_tid].remove_edges[cid.to_u64()] = rem_pid
+    }
+    add_pid
+}
+
+@cold
+priv fn World.create_remove_plan(mut w: World, src_tid: u64, cid: u8) -> i32 {
+    let src_mask: ComponentMask = w.tables[src_tid].mask
+    let dst_mask: ComponentMask = mask_without_bit(src_mask, cid)
+    let dst_tid: u64 = w.get_or_create_table(dst_mask).to_u64()
+    let rem_plan: MovePlan = build_move_plan(src_mask, dst_mask, dst_tid.to_i32(), -1, cid.to_i16())
+    let need_rev: bool = w.tables[dst_tid].add_edges[cid.to_u64()] == NO_EDGE
+    let add_plan: MovePlan = build_move_plan(dst_mask, src_mask, src_tid.to_i32(), cid.to_i16(), -1)
+    let rem_pid: i32 = w.move_plans.len().to_i32()
+    w.move_plans.push(move rem_plan)
+    w.tables[src_tid].remove_edges[cid.to_u64()] = rem_pid
+    if need_rev {
+        let add_pid: i32 = w.move_plans.len().to_i32()
+        w.move_plans.push(move add_plan)
+        w.tables[dst_tid].add_edges[cid.to_u64()] = add_pid
+    }
+    rem_pid
+}
+
+@inline
+priv fn World.migrate_entity(mut w: World, e: u64, src_tid: u64, src_row: u64, pid: i32) -> u64 {
+    let dst_tid: u64 = w.move_plans[pid.to_u64()].dst_tid.to_u64()
+    if src_tid == dst_tid { return src_row }
+    let last: u64 = w.tables[src_tid].len - 1
+    let need_swap: bool = src_row < last
+    let dst_row: u64 = w.tables[dst_tid].len
+    w.tables[dst_tid].entities.push(e)
+    w.tables[dst_tid].len = dst_row + 1
+
+    let moved: u64 = NULL_ENTITY
+    if need_swap {
+        moved = w.tables[src_tid].entities[last]
+        w.tables[src_tid].entities[src_row] = moved
+    }
+    w.tables[src_tid].entities.truncate(last)
+
+    let sc_len: u64 = w.move_plans[pid.to_u64()].shared_cids.len()
+    for k in 0..sc_len {
+        let cid: u8 = w.move_plans[pid.to_u64()].shared_cids[k]
+        if cid == CID_POS {
+            let v: Pos = w.tables[src_tid].pos_col[src_row]
+            w.tables[dst_tid].pos_col.push(v)
+            swap_remove_pos(mut w.tables[src_tid].pos_col, src_row, last)
+        } else if cid == CID_VEL {
+            let v: Vel = w.tables[src_tid].vel_col[src_row]
+            w.tables[dst_tid].vel_col.push(v)
+            swap_remove_vel(mut w.tables[src_tid].vel_col, src_row, last)
+        } else if cid == CID_HEALTH {
+            let v: Health = w.tables[src_tid].health_col[src_row]
+            w.tables[dst_tid].health_col.push(v)
+            swap_remove_health(mut w.tables[src_tid].health_col, src_row, last)
+        } else if cid == CID_ARMOR {
+            let v: Armor = w.tables[src_tid].armor_col[src_row]
+            w.tables[dst_tid].armor_col.push(v)
+            swap_remove_armor(mut w.tables[src_tid].armor_col, src_row, last)
+        } else if cid == CID_TAG0 {
+            let v: Tag = w.tables[src_tid].tag0_col[src_row]
+            w.tables[dst_tid].tag0_col.push(v)
+            swap_remove_tag(mut w.tables[src_tid].tag0_col, src_row, last)
+        } else if cid == CID_TAG1 {
+            let v: Tag = w.tables[src_tid].tag1_col[src_row]
+            w.tables[dst_tid].tag1_col.push(v)
+            swap_remove_tag(mut w.tables[src_tid].tag1_col, src_row, last)
+        } else if cid == CID_TAG2 {
+            let v: Tag = w.tables[src_tid].tag2_col[src_row]
+            w.tables[dst_tid].tag2_col.push(v)
+            swap_remove_tag(mut w.tables[src_tid].tag2_col, src_row, last)
+        } else if cid == CID_TAG3 {
+            let v: Tag = w.tables[src_tid].tag3_col[src_row]
+            w.tables[dst_tid].tag3_col.push(v)
+            swap_remove_tag(mut w.tables[src_tid].tag3_col, src_row, last)
+        }
+    }
+
+    let rem_cid: i16 = w.move_plans[pid.to_u64()].removed_cid
+    if rem_cid >= 0 {
+        let rc: u8 = rem_cid.to_u8()
+        if rc == CID_POS { swap_remove_pos(mut w.tables[src_tid].pos_col, src_row, last) }
+        else if rc == CID_VEL { swap_remove_vel(mut w.tables[src_tid].vel_col, src_row, last) }
+        else if rc == CID_HEALTH { swap_remove_health(mut w.tables[src_tid].health_col, src_row, last) }
+        else if rc == CID_ARMOR { swap_remove_armor(mut w.tables[src_tid].armor_col, src_row, last) }
+        else if rc == CID_TAG0 { swap_remove_tag(mut w.tables[src_tid].tag0_col, src_row, last) }
+        else if rc == CID_TAG1 { swap_remove_tag(mut w.tables[src_tid].tag1_col, src_row, last) }
+        else if rc == CID_TAG2 { swap_remove_tag(mut w.tables[src_tid].tag2_col, src_row, last) }
+        else if rc == CID_TAG3 { swap_remove_tag(mut w.tables[src_tid].tag3_col, src_row, last) }
+    }
+
+    w.tables[src_tid].len = last
+    if moved != NULL_ENTITY {
+        w.entities.set_row_only(moved, src_row.to_u32())
+    }
+    w.entities.set_location(e, dst_tid.to_u32(), dst_row.to_u32())
+    dst_row
+}
+
+@inline
+pub fn World.set_armor(mut w: World, e: u64, val: Armor) -> bool {
+    let .Some(loc) = w.entities.get_location(e) else { return false }
+    let src_tid: u64 = loc.tid.to_u64()
+    let src_row: u64 = loc.row.to_u64()
+    if mask_has_bit(w.tables[src_tid].mask, CID_ARMOR) {
+        w.tables[src_tid].armor_col[src_row] = val
+        return true
+    }
+    let pid: i32 = w.tables[src_tid].add_edges[CID_ARMOR.to_u64()]
+    if pid < 0 { pid = w.create_add_plan(src_tid, CID_ARMOR) }
+    let dst_tid: u64 = w.move_plans[pid.to_u64()].dst_tid.to_u64()
+    let _dst_row: u64 = w.migrate_entity(e, src_tid, src_row, pid)
+    w.tables[dst_tid].armor_col.push(val)
+    true
+}
+
+@inline
+pub fn World.set_tag(mut w: World, e: u64, cid: u8, val: Tag) -> bool {
+    let .Some(loc) = w.entities.get_location(e) else { return false }
+    let src_tid: u64 = loc.tid.to_u64()
+    let src_row: u64 = loc.row.to_u64()
+    if mask_has_bit(w.tables[src_tid].mask, cid) {
+        if cid == CID_TAG0 { w.tables[src_tid].tag0_col[src_row] = val }
+        else if cid == CID_TAG1 { w.tables[src_tid].tag1_col[src_row] = val }
+        else if cid == CID_TAG2 { w.tables[src_tid].tag2_col[src_row] = val }
+        else if cid == CID_TAG3 { w.tables[src_tid].tag3_col[src_row] = val }
+        return true
+    }
+    let pid: i32 = w.tables[src_tid].add_edges[cid.to_u64()]
+    if pid < 0 { pid = w.create_add_plan(src_tid, cid) }
+    let dst_tid: u64 = w.move_plans[pid.to_u64()].dst_tid.to_u64()
+    let _dst_row: u64 = w.migrate_entity(e, src_tid, src_row, pid)
+    if cid == CID_TAG0 { w.tables[dst_tid].tag0_col.push(val) }
+    else if cid == CID_TAG1 { w.tables[dst_tid].tag1_col.push(val) }
+    else if cid == CID_TAG2 { w.tables[dst_tid].tag2_col.push(val) }
+    else if cid == CID_TAG3 { w.tables[dst_tid].tag3_col.push(val) }
+    true
+}
+
+@inline
+pub fn World.remove_component(mut w: World, e: u64, cid: u8) -> bool {
+    let .Some(loc) = w.entities.get_location(e) else { return false }
+    let src_tid: u64 = loc.tid.to_u64()
+    let src_row: u64 = loc.row.to_u64()
+    if !mask_has_bit(w.tables[src_tid].mask, cid) { return false }
+    let pid: i32 = w.tables[src_tid].remove_edges[cid.to_u64()]
+    if pid < 0 { pid = w.create_remove_plan(src_tid, cid) }
+    let _dst_row: u64 = w.migrate_entity(e, src_tid, src_row, pid)
+    true
+}
+
+@inline
+pub fn World.spawn2_pv(mut w: World, p: Pos, v: Vel) -> u64 {
+    let m: ComponentMask = mask_with_bit(mask_single(CID_POS), CID_VEL)
+    let tid: u32 = w.get_or_create_table(m)
+    let t_idx: u64 = tid.to_u64()
+    let row: u32 = w.tables[t_idx].len.to_u32()
+    let e: u64 = w.entities.alloc_entity(tid, row)
+    w.tables[t_idx].entities.push(e)
+    w.tables[t_idx].pos_col.push(p)
+    w.tables[t_idx].vel_col.push(v)
+    w.tables[t_idx].len += 1
+    e
+}
+
+pub fn World.spawn_batch2_pv(mut w: World, count: u64, init_p: Pos, init_v: Vel) -> u64 {
+    if count == 0 { return 0 }
+    let m: ComponentMask = mask_with_bit(mask_single(CID_POS), CID_VEL)
+    let tid: u32 = w.get_or_create_table(m)
+    let t_idx: u64 = tid.to_u64()
+    let start_row: u64 = w.tables[t_idx].len
+    w.entities.reserve_fresh_slots(count, tid, start_row.to_u32(), mut w.tables[t_idx].entities)
+    w.tables[t_idx].pos_col.reserve(count)
+    w.tables[t_idx].vel_col.reserve(count)
+    for _i in 0..count {
+        w.tables[t_idx].pos_col.push(init_p)
+        w.tables[t_idx].vel_col.push(init_v)
+    }
+    w.tables[t_idx].len = start_row + count
+    start_row
+}
+
+pub fn World.spawn_batch3_pvh(mut w: World, count: u64, init_p: Pos, init_v: Vel, init_h: Health) -> u64 {
+    if count == 0 { return 0 }
+    let m: ComponentMask = mask_with_bit(mask_with_bit(mask_single(CID_POS), CID_VEL), CID_HEALTH)
+    let tid: u32 = w.get_or_create_table(m)
+    let t_idx: u64 = tid.to_u64()
+    let start_row: u64 = w.tables[t_idx].len
+    w.entities.reserve_fresh_slots(count, tid, start_row.to_u32(), mut w.tables[t_idx].entities)
+    w.tables[t_idx].pos_col.reserve(count)
+    w.tables[t_idx].vel_col.reserve(count)
+    w.tables[t_idx].health_col.reserve(count)
+    for _i in 0..count {
+        w.tables[t_idx].pos_col.push(init_p)
+        w.tables[t_idx].vel_col.push(init_v)
+        w.tables[t_idx].health_col.push(init_h)
+    }
+    w.tables[t_idx].len = start_row + count
+    start_row
+}
+
+// ---------------------------------------------------------------------------
+// Paged SparsePool<T> (4096-slot lazy pages + dense swap-remove bijection)
+// ---------------------------------------------------------------------------
+
+pub struct SparsePool<T: Copy> {
+    pub pages: Vec<Vec<u32>>
+    pub dense_entities: Vec<u64>
+    pub dense_values: Vec<T>
+}
+
+pub fn SparsePool.new<T: Copy>() -> SparsePool<T> {
+    SparsePool<T> {
+        pages: [],
+        dense_entities: [],
+        dense_values: [],
+    }
+}
+
+@cold
+priv fn SparsePool.ensure_page<T: Copy>(mut p: SparsePool<T>, page_idx: u64) {
+    while p.pages.len() <= page_idx {
+        p.pages.push([])
+    }
+    if p.pages[page_idx].len() == 0 {
+        p.pages[page_idx] = Vec.filled<u32>(SPARSE_PAGE_SIZE, EMPTY_DENSE_ROW)
+    }
+}
+
+@inline
+pub fn SparsePool.len<T: Copy>(p: SparsePool<T>) -> u64 {
+    p.dense_entities.len()
+}
+
+@inline
+pub fn SparsePool.has<T: Copy>(p: SparsePool<T>, e: u64) -> bool {
+    let s: u64 = entity_slot(e).to_u64()
+    let page_idx: u64 = s >> SPARSE_PAGE_SHIFT
+    let page_off: u64 = s & SPARSE_PAGE_MASK
+    if page_idx >= p.pages.len() { return false }
+    if p.pages[page_idx].len() == 0 { return false }
+    let row: u64 = p.pages[page_idx][page_off].to_u64()
+    row < p.dense_entities.len() && p.dense_entities[row] == e
+}
+
+@inline
+pub fn SparsePool.upsert<T: Copy>(mut p: SparsePool<T>, e: u64, move val: T) -> bool {
+    let s: u64 = entity_slot(e).to_u64()
+    let page_idx: u64 = s >> SPARSE_PAGE_SHIFT
+    let page_off: u64 = s & SPARSE_PAGE_MASK
+    if page_idx >= p.pages.len() || p.pages[page_idx].len() == 0 {
+        p.ensure_page(page_idx)
+    }
+    let existing: u32 = p.pages[page_idx][page_off]
+    if existing != EMPTY_DENSE_ROW {
+        let r: u64 = existing.to_u64()
+        p.dense_entities[r] = e
+        p.dense_values[r] = move val
+        return false
+    }
+    let row: u64 = p.dense_entities.len()
+    p.dense_entities.push(e)
+    p.dense_values.push(move val)
+    p.pages[page_idx][page_off] = row.to_u32()
+    true
+}
+
+@inline
+pub fn SparsePool.remove<T: Copy>(mut p: SparsePool<T>, e: u64) -> bool {
+    let s: u64 = entity_slot(e).to_u64()
+    let page_idx: u64 = s >> SPARSE_PAGE_SHIFT
+    let page_off: u64 = s & SPARSE_PAGE_MASK
+    if page_idx >= p.pages.len() { return false }
+    if p.pages[page_idx].len() == 0 { return false }
+    let raw_row: u32 = p.pages[page_idx][page_off]
+    if raw_row == EMPTY_DENSE_ROW { return false }
+    let row: u64 = raw_row.to_u64()
+    let n: u64 = p.dense_entities.len()
+    if row >= n || p.dense_entities[row] != e { return false }
+    let last: u64 = n - 1
+    if row < last {
+        let moved: u64 = p.dense_entities[last]
+        p.dense_entities[row] = moved
+        p.dense_values.swap(row, last)
+        let ms: u64 = entity_slot(moved).to_u64()
+        p.pages[ms >> SPARSE_PAGE_SHIFT][ms & SPARSE_PAGE_MASK] = row.to_u32()
+    }
+    p.pages[page_idx][page_off] = EMPTY_DENSE_ROW
+    p.dense_entities.truncate(last)
+    p.dense_values.truncate(last)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Epoch-cached QueryPlan
+// ---------------------------------------------------------------------------
+
+pub struct QueryPlan {
+    pub include_mask: ComponentMask
+    pub exclude_mask: ComponentMask
+    pub epoch: u32
+    pub matches: Vec<u32>
+}
+
+pub fn QueryPlan.new(include_mask: ComponentMask, exclude_mask: ComponentMask) -> QueryPlan {
+    QueryPlan {
+        include_mask,
+        exclude_mask,
+        epoch: 0,
+        matches: [],
+    }
+}
+
+@cold
+pub fn QueryPlan.refresh(mut q: QueryPlan, w: World) {
+    q.matches.clear()
+    for tid in 0..w.tables.len() {
+        let m: ComponentMask = w.tables[tid].mask
+        if mask_contains_all(m, q.include_mask) && mask_contains_none(m, q.exclude_mask) {
+            q.matches.push(tid.to_u32())
+        }
+    }
+    q.epoch = w.archetype_epoch
+}
+
+@inline
+pub fn QueryPlan.sync(mut q: QueryPlan, w: World) {
+    if q.epoch != w.archetype_epoch {
+        q.refresh(w)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Double-buffered EventChannel<E> + EventCursor
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct EventCursor {
+    pub last_epoch: u64
+    pub prev_read: u64
+    pub curr_read: u64
+}
+
+pub fn EventCursor.new() -> EventCursor {
+    EventCursor { last_epoch: 0, prev_read: 0, curr_read: 0 }
+}
+
+pub struct EventChannel<E: Copy> {
+    pub buf0: Vec<E>
+    pub buf1: Vec<E>
+    pub active: u8
+    pub epoch: u64
+}
+
+pub fn EventChannel.new<E: Copy>() -> EventChannel<E> {
+    EventChannel<E> {
+        buf0: Vec.with_capacity<E>(64),
+        buf1: Vec.with_capacity<E>(64),
+        active: 0,
+        epoch: 1,
+    }
+}
+
+@inline
+pub fn EventChannel.send<E: Copy>(mut ch: EventChannel<E>, move ev: E) {
+    if ch.active == 0 {
+        ch.buf0.push(move ev)
+    } else {
+        ch.buf1.push(move ev)
+    }
+}
+
+@overflow(wrap)
+@inline
+pub fn EventChannel.swap<E: Copy>(mut ch: EventChannel<E>) {
+    if ch.active == 0 {
+        ch.active = 1
+        ch.buf1.clear()
+    } else {
+        ch.active = 0
+        ch.buf0.clear()
+    }
+    ch.epoch = ch.epoch + 1
+}
+
+@overflow(wrap)
+@inline
+pub fn EventChannel.advance_cursor<E: Copy>(ch: EventChannel<E>, mut cur: EventCursor) {
+    if cur.last_epoch != ch.epoch {
+        if cur.last_epoch + 1 == ch.epoch {
+            cur.prev_read = cur.curr_read
+        } else {
+            cur.prev_read = 0
+        }
+        cur.curr_read = 0
+        cur.last_epoch = ch.epoch
+    }
+}

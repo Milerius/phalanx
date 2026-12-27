@@ -38,22 +38,41 @@ Most ECS libraries force a trade-off between **archetype iteration speed** (Flec
 
 ## Head-to-Head Benchmarks
 
-Measured on Apple Silicon (ARM64) with `just bench` ([run_benchmarks.py](benchmarks/run_benchmarks.py), best of 5 runs). **Every engine and backend is verified against bit-identical integer checksums** so no dead-code elimination or semantic drift can skew results.
+Measured on Apple Silicon (ARM64) with `just bench` ([run_benchmarks.py](benchmarks/run_benchmarks.py), best of 5 runs). **Every engine, language port, and backend is verified against bit-identical integer checksums** so no dead-code elimination or semantic drift can skew results.
+
+### Phalanx (Nimony) vs EnTT, Flecs, and `bevy_ecs`
 
 | Benchmark | Phalanx-C (`clang -O3`) | Phalanx-Native (`nimony n`, no C) | EnTT v3.14.0 (`clang++ -O3`) | Flecs v4.0.4 (`clang -O3`) | `bevy_ecs` 0.15 (`cargo --release`) | Phalanx-C vs Best |
 |---|---:|---:|---:|---:|---:|---:|
-| `spawn_batch_100k` | **0.273 ms** | 0.899 ms | 1.499 ms | 0.956 ms | 1.267 ms | **3.51x FASTER** |
-| `iter2_100k_x50` | **2.827 ms** | 5.548 ms | 7.381 ms | 2.895 ms | 6.952 ms | **1.02x FASTER** |
-| `iter3_100k_x50` | **3.924 ms** | 6.965 ms | 6.573 ms | 3.993 ms | 9.142 ms | **1.02x FASTER** |
-| `iter_frag16_100k_x50` | 2.947 ms | 5.660 ms | 9.950 ms | **2.944 ms** | 7.032 ms | 1.00x (0.003 ms) |
-| `churn_sparse_50k` | **0.358 ms** | 0.435 ms | 0.898 ms | 2.681 ms | 1.952 ms | **2.51x FASTER** |
-| `add_remove_table_20k` | 0.425 ms | 0.824 ms | **0.276 ms** | 1.370 ms | 1.974 ms | 3.22x faster than Flecs |
-| `events_100k_x10` | **0.643 ms** | 1.519 ms | 6.013 ms | 37.738 ms | 1.669 ms | **2.60x FASTER** |
+| `spawn_batch_100k` | **0.266 ms** | 0.936 ms | 1.610 ms | 1.408 ms | 1.338 ms | **5.03x FASTER** |
+| `iter2_100k_x50` | **2.805 ms** | 5.494 ms | 7.238 ms | 2.854 ms | 6.922 ms | **1.02x FASTER** |
+| `iter3_100k_x50` | **3.932 ms** | 8.032 ms | 6.407 ms | 3.977 ms | 9.214 ms | **1.01x FASTER** |
+| `iter_frag16_100k_x50` | **2.884 ms** | 5.793 ms | 10.085 ms | 2.893 ms | 7.774 ms | **1.00x FASTER** |
+| `churn_sparse_50k` | **0.351 ms** | 0.452 ms | 0.885 ms | 2.675 ms | 2.120 ms | **2.52x FASTER** |
+| `add_remove_table_20k` | 0.429 ms | 0.832 ms | **0.273 ms** | 1.352 ms | 2.012 ms | 3.15x faster than Flecs |
+| `events_100k_x10` | **0.642 ms** | 1.526 ms | 6.888 ms | 37.821 ms | 1.969 ms | **3.07x FASTER** |
+
+### 1:1 Multi-Language Phalanx Ports (Same Dual-Storage Hybrid ECS + Native Formal Proofs)
+
+To compare modern systems languages and compilers apples-to-apples on the exact same Dual-Storage Hybrid ECS architecture (generational `EntityDir`, 256-bit `ComponentMask`, SoA `ArchetypeTable` + cached `MovePlan`, lazily paged 4096-slot `SparsePool`, epoch `QueryPlan`, double-buffered `EventChannel` + `EventCursor`), Phalanx includes 1:1 implementations under [`ports/`](ports/) in **Pure non-OOP C++26** (compiled with both [FTLC](https://github.com/rysana-os/ftlc) and Clang++), **Zig**, **Blood**, and **CleverLang**, each verified with its own native proof/contract tooling (`just verify-ports`). *(Note: Rattle was omitted because it targets x86-64 Linux only and does not run on macOS ARM64.)*
+
+| Benchmark | Nimony-C | Nimony-Nat | C++26-Clang | C++26-FTLC | Zig 0.17 | Blood 0.0.25 | Clever-C | Clever-LLVM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `spawn_batch_100k` | 0.266 ms | 0.936 ms | **0.122 ms** | 0.498 ms | 0.267 ms | 0.369 ms | 1.448 ms | 1.104 ms |
+| `iter2_100k_x50` | **2.805 ms** | 5.494 ms | 2.824 ms | 4.383 ms | 3.929 ms | 3.583 ms | 9.040 ms | 7.016 ms |
+| `iter3_100k_x50` | 3.932 ms | 8.032 ms | **3.829 ms** | 5.517 ms | 5.102 ms | 5.300 ms | 13.514 ms | 11.299 ms |
+| `iter_frag16_100k_x50` | **2.884 ms** | 5.793 ms | 2.911 ms | 4.421 ms | 3.938 ms | 3.599 ms | 7.221 ms | 7.185 ms |
+| `churn_sparse_50k` | 0.351 ms | 0.452 ms | 0.250 ms | 0.199 ms | **0.144 ms** | 0.412 ms | 0.417 ms | 0.518 ms |
+| `add_remove_table_20k` | 0.429 ms | 0.832 ms | **0.358 ms** | 0.393 ms | 0.505 ms | 0.462 ms | 1.277 ms | 1.233 ms |
+| `events_100k_x10` | 0.642 ms | 1.526 ms | 0.661 ms | 0.916 ms | 0.887 ms | **0.636 ms** | 1.174 ms | 2.625 ms |
 
 Key takeaways:
-- **Phalanx-C** takes **#1 overall on 5 of 7 benchmarks** (`spawn_batch_100k` 3.51x faster, `events_100k_x10` 2.60x faster, `churn_sparse_50k` 2.51x faster, `iter2_100k_x50`, and `iter3_100k_x50`), ties Flecs within 0.1% on `iter_frag16_100k_x50`, and beats archetype peers Flecs (**3.22x**) and `bevy_ecs` (**4.64x**) on `add_remove_table_20k`.
-- **Phalanx-Native (`nimony n`, zero C compiler / zero LLVM)** beats Rust `bevy_ecs` (`-C target-cpu=native`) on **all 7 of 7 benchmarks**.
-- **Phalanx-WASM32 (`nimony w`, Node V8 JIT)** runs `iter2_100k_x50` in **7.914 ms** (checksum `32400000`) from a **31,746 B (31.0 KiB)** standalone binary.
+- **Nimony-C** takes **#1 overall** on `iter2_100k_x50` (`2.805 ms`) and `iter_frag16_100k_x50` (`2.884 ms`), beating even Pure C++26 Clang++ and Flecs.
+- **Pure non-OOP C++26 (Clang++)** leads `spawn_batch_100k` (`0.122 ms`), `iter3_100k_x50` (`3.829 ms`), and archetype `add_remove_table_20k` (`0.358 ms`); **FTLC 0.4.27** (`a64-macos` experimental) beats Clang++ on `churn_sparse_50k` (`0.199 ms`) and beats EnTT and `bevy_ecs` on 6/7 benchmarks while enforcing C++26 P2900 `pre`/`post`/`contract_assert` contracts and `--diff-opt` (`-O0` vs `-O3`) equivalence.
+- **Zig 0.17.1** takes **#1 overall** on `churn_sparse_50k` (`0.144 ms`, 6.1x faster than EnTT and 18.6x faster than Flecs) with `comptime` proofs and Debug/ReleaseSafe verification.
+- **Blood 0.0.25** takes **#1 overall** on `events_100k_x10` (`0.636 ms`) and runs `iter2`/`iter_frag16` in `3.58 ms` with zero unsafe code, full bounds checks, and `pkg/verify` exhaustive BFS model checking + break-the-fix mutation gates.
+- **CleverLang 0.4.3** proves **49/49 formal laws** (`clever prove`: 17 LRAT-checked BV/Data kernel laws + 32 Lean 4 proofs) and passes **119/119** `clever test` laws while beating `bevy_ecs` on spawn, sparse churn, table add/remove, and events.
+- **Phalanx-WASM32 (`nimony w`, Node V8 JIT)** runs `iter2_100k_x50` in **8.358 ms** (checksum `32400000`) from a **31,746 B (31.0 KiB)** standalone binary.
 
 ---
 
@@ -179,10 +198,12 @@ just check
 | **Multi-Backend Parity** | `nimony c`, `nimony n`, `nimony w` | Unit, DSL, scheduler, events, and WASM smoke suites verified across C/Clang, Native AArch64/x64, and WASM32. |
 | **100% Coverage** | [coverage.py](scripts/coverage.py) | LLVM source-based coverage enforcing **100.00%** deduplicated Phalanx function coverage (`110/110`). |
 | **Repo Ratchets** | [ratchets.toml](ratchets.toml) + [ratchets.py](scripts/ratchets.py) | File (`<= 500` LOC) and proc (`<= 85` LOC) caps, WASM size ceiling (`<= 64 KiB`), and SHA-256 drift detection via [formal-manifest.toml](proofs/formal-manifest.toml). |
+| **Multi-Language Port Proofs** | `just verify-ports` ([ports/](ports/)) | Zig `comptime` + Debug/ReleaseSafe suites; FTLC C++26 P2900 `pre`/`post`/`contract_assert` + UBSan + `--diff-opt`; Blood `pkg/verify` (`verify.explore` + `verify.breaks` mutation gate + `verify.property`); CleverLang `clever prove` (49/49 BV + Data + Lean 4 laws) + `clever test` (119/119). |
 
-Run head-to-head benchmarks against EnTT, Flecs, and `bevy_ecs`:
+Run head-to-head benchmarks across all Phalanx ports, EnTT, Flecs, and `bevy_ecs`:
 
 ```bash
+just verify-ports
 just bench
 ```
 
