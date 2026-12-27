@@ -73,6 +73,23 @@ Key takeaways:
 - **Zig 0.17.1** takes **#1 overall** on `churn_sparse_50k` (`0.151 ms`, 5.8x faster than EnTT and 17.6x faster than Flecs) with `comptime` proofs and Debug/ReleaseSafe verification.
 - **CleverLang 0.4.3** proves **49/49 formal laws** (`clever prove`: 17 LRAT-checked BV/Data kernel laws + 32 Lean 4 proofs) and passes **119/119** `clever test` laws while beating `bevy_ecs` on spawn, sparse churn, table add/remove, and events.
 
+### Multi-Threaded / Parallel Benchmarks (18-Core Apple Silicon: 6 P-Cores + 12 E-Cores)
+
+Run with `just bench-par` ([run_par_benchmarks.py](benchmarks/run_par_benchmarks.py), best of 5 runs, **12 binaries verified bit-identical on every checksum**). Benchmarks test memory-bandwidth streaming (`par_iter2_1m_x20`: 1,000,000 entities x 20 ticks), CPU-bound per-entity compute (`par_compute_200k_x20`: 200,000 entities x 20 ticks x 64-step PRNG/AI step), and fragmented parallel archetype dispatch (`par_frag16_500k_x20`: 500,000 entities across 16 archetypes x 20 ticks x 16-step kernel).
+
+| Benchmark | Phx-C 1T | Phx-C Par (`std/parfor`) | Phx-Nat Par (`nimony n`) | C++26-Clang (Par) | C++26-FTLC (Par) | Zig 0.17 (Par) | Blood 0.0.25 (`PoolTasks`) | Clever-C (`par for`) | Clever-LLVM (`par for`) | Flecs v4 (`ecs_set_threads`) | EnTT v3.14 (Par) | `bevy_ecs` 0.15 (`par_iter_mut`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `par_iter2_1m_x20` | 11.460 ms | 2.760 ms | 3.803 ms | **1.908 ms** | 1.923 ms | 1.953 ms | 2.324 ms | 2.845 ms | 2.795 ms | 2.926 ms | 2.056 ms | 4.124 ms |
+| `par_compute_200k_x20` | 269.986 ms | 23.046 ms | 41.503 ms | **14.180 ms** | 15.217 ms | 15.520 ms | 15.906 ms | 16.216 ms | 15.826 ms | 16.975 ms | 14.422 ms | 17.667 ms |
+| `par_frag16_500k_x20` | 18.024 ms | 2.797 ms | 17.121 ms | **1.196 ms** | 5.190 ms | 5.215 ms | 2.407 ms | 11.639 ms | 8.931 ms | 2.801 ms | 5.574 ms | 3.738 ms |
+
+Multi-threaded takeaways:
+- **Pure non-OOP C++26 (Clang++, 128B cache-line aligned atomic work-stealing `pthread` pool + ARM64 `isb` pause)** sweeps **3/3 #1 overall**: `1.908 ms` (6.01x, saturating unified memory bandwidth), `14.180 ms` (19.04x vs Nimony 1T), and `1.196 ms` (15.07x vs Nimony 1T). **FTLC 0.4.27** compiles `<atomic>` + `<pthread.h>` + `-std=c++26` cleanly and takes **#2 on `par_iter2_1m_x20`** (`1.923 ms`, within 0.8% of Clang++) and **#3 on `par_compute_200k_x20`** (`15.217 ms`, beating Zig, Blood, CleverLang, Flecs, and `bevy_ecs`).
+- **Blood 0.0.25 (`provide { std.tasks.PoolTasks }` + `par_for_chunks_mut`, zero `unsafe`)** beats both **Flecs** and **`bevy_ecs`** on **all 3/3 parallel workloads** (`2.324 ms`, `15.906 ms`, and **#2 overall** `2.407 ms` on `par_frag16_500k_x20`) using capability-checked structured task parallelism.
+- **Nimony-C (`std/parfor`, `CpuBound`)** requires zero manual thread management and beats **Flecs** and **`bevy_ecs`** on `par_iter2_1m_x20` (`2.760 ms`) and `par_frag16_500k_x20` (`2.797 ms`, #3 overall). Even **Nimony-Native (`nimony n`)** compiles and executes `std/parfor` natively on AArch64 with zero C compiler, beating Rust `bevy_ecs` on `par_iter2_1m_x20` (`3.803 ms` vs `4.124 ms`).
+- **CleverLang 0.4.3 (statically race-free `par for`)** hits `2.795 ms` on `par_iter2` and `15.826 ms` (17.06x) on `par_compute` (beating Blood, Flecs, and `bevy_ecs` on compute!), while exposing its current `par for` constraint on `par_frag16`: because `par for` only operates on flat primitive buffers (`U8`/`U16`/`U32`/`U64`), nested fragmented archetype tables incur per-table barriers (`8.931 ms`).
+- **Zig 0.17.1** hits `1.953 ms` (5.87x) on `par_iter2` and `15.520 ms` (17.40x) on `par_compute`; **EnTT v3.14.0** scales strongly on flat owning groups (`2.056 ms`, `14.422 ms` #2 overall) but pays sparse-set indirection on `par_frag16_500k_x20` (`5.574 ms` vs `1.196 ms` C++26 / `2.407 ms` Blood / `2.797 ms` Nimony-C / `2.801 ms` Flecs).
+
 ---
 
 ## Architecture at a Glance

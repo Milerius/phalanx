@@ -1,0 +1,164 @@
+// Multi-threaded Phalanx-CleverLang benchmark using native statically race-free `par for`.
+// Stores 4-word Pos/Vel as `Buf<U32>` IEEE-754 bit patterns + Health as `Buf<U32>` so
+// CleverLang's native `par for (... in buf.chunksExact(4))` runs across all CPU cores
+// with static race-freedom guarantees.
+// Prints CSV: `bench_name,best_ns,checksum`.
+
+const REPS: U64 = 5u64
+const U64_MAX: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+data BenchRes(val ns: U64, val chk: I64)
+
+fun makePosBuf(n: U64): Buf<U32> {
+  val px = 1.0f32.toBits()
+  val py = 2.0f32.toBits()
+  val pz = 3.0f32.toBits()
+  val pp = 0.0f32.toBits()
+  var pb = Buf<U32>.withCapacity(n *% 4u64)
+  for (i in 0u64 until n) {
+    pb.push(px)
+    pb.push(py)
+    pb.push(pz)
+    pb.push(pp)
+  }
+  pb
+}
+
+fun makeVelBuf(n: U64): Buf<U32> {
+  val vx = 0.25f32.toBits()
+  val vy = 0.5f32.toBits()
+  val vz = 0.75f32.toBits()
+  val pp = 0.0f32.toBits()
+  var vb = Buf<U32>.withCapacity(n *% 4u64)
+  for (i in 0u64 until n) {
+    vb.push(vx)
+    vb.push(vy)
+    vb.push(vz)
+    vb.push(pp)
+  }
+  vb
+}
+
+fun makeHpBuf(n: U64): Buf<U32> {
+  var hb = Buf<U32>()
+  hb.resize(n, 100u32)
+  hb
+}
+
+fun stepParIter2(pb: &mut Buf<U32>, vb: &Buf<U32>) {
+  par for (i, p in pb.chunksExact(4u64), v in vb.chunksExact(4u64)) {
+    p[0u64] = (F32.fromBits(p[0u64]) + F32.fromBits(v[0u64])).toBits()
+    p[1u64] = (F32.fromBits(p[1u64]) + F32.fromBits(v[1u64])).toBits()
+    p[2u64] = (F32.fromBits(p[2u64]) + F32.fromBits(v[2u64])).toBits()
+  }
+}
+
+fun stepParHp64(hb: &mut Buf<U32>) {
+  par for (i, h in hb.elements()) {
+    var s = h
+    for (k in 0u64 until 64u64) {
+      s = (s *% 1664525u32 +% 1013904223u32) ^ (s >> 13u32)
+    }
+    h = s & 0x00FFFFFFu32
+  }
+}
+
+fun stepParHp16(hb: &mut Buf<U32>) {
+  par for (i, h in hb.elements()) {
+    var s = h
+    for (k in 0u64 until 16u64) {
+      s = (s *% 1664525u32 +% 1013904223u32) ^ (s >> 13u32)
+    }
+    h = s & 0x00FFFFFFu32
+  }
+}
+
+fun sumPosF64(pb: &Buf<U32>, n: U64): F64 {
+  var sum: F64 = 0.0f64
+  for (i in 0u64 until n) {
+    val base = i *% 4u64
+    sum = sum + F32.fromBits(pb[base]).toF64() + F32.fromBits(pb[base +% 1u64]).toF64() + F32.fromBits(pb[base +% 2u64]).toF64()
+  }
+  sum
+}
+
+fun benchParIter2(clock: &mut Clock): BenchRes {
+  var best = U64_MAX
+  var chk: I64 = 0i64
+  for (r in 0u64 until REPS) {
+    var pb = makePosBuf(1000000u64)
+    val vb = makeVelBuf(1000000u64)
+    val t0 = clock.now()
+    for (tick in 0u64 until 20u64) {
+      stepParIter2(pb, vb)
+    }
+    val dt = clock.now() -% t0
+    if (dt < best) { best = dt }
+    chk = (sumPosF64(pb, 1000000u64) * 4.0f64).truncI64()
+  }
+  BenchRes(best, chk)
+}
+
+fun benchParCompute(clock: &mut Clock): BenchRes {
+  var best = U64_MAX
+  var chk: I64 = 0i64
+  for (r in 0u64 until REPS) {
+    var pb = makePosBuf(200000u64)
+    val vb = makeVelBuf(200000u64)
+    var hb = makeHpBuf(200000u64)
+    val t0 = clock.now()
+    for (tick in 0u64 until 20u64) {
+      stepParIter2(pb, vb)
+      stepParHp64(hb)
+    }
+    val dt = clock.now() -% t0
+    if (dt < best) { best = dt }
+    var sumHp: I64 = 0i64
+    for (i in 0u64 until 200000u64) { sumHp = sumHp +% hb[i].toI64() }
+    chk = sumHp +% (sumPosF64(pb, 200000u64) * 4.0f64).truncI64()
+  }
+  BenchRes(best, chk)
+}
+
+fun benchParFrag16(clock: &mut Clock): BenchRes {
+  var best = U64_MAX
+  var chk: I64 = 0i64
+  for (r in 0u64 until REPS) {
+    var posTables = Buf<Buf<U32>>()
+    var velTables = Buf<Buf<U32>>()
+    var hpTables = Buf<Buf<U32>>()
+    for (combo in 0u64 until 16u64) {
+      posTables.push(makePosBuf(31250u64))
+      velTables.push(makeVelBuf(31250u64))
+      hpTables.push(makeHpBuf(31250u64))
+    }
+    val t0 = clock.now()
+    for (tick in 0u64 until 20u64) {
+      for (mi in 0u64 until 16u64) {
+        stepParIter2(posTables[mi], velTables[mi])
+        stepParHp16(hpTables[mi])
+      }
+    }
+    val dt = clock.now() -% t0
+    if (dt < best) { best = dt }
+    var sumHp: I64 = 0i64
+    var sumPos: F64 = 0.0f64
+    for (mi in 0u64 until 16u64) {
+      for (i in 0u64 until 31250u64) { sumHp = sumHp +% hpTables[mi][i].toI64() }
+      sumPos = sumPos + sumPosF64(posTables[mi], 31250u64)
+    }
+    chk = sumHp +% (sumPos * 4.0f64).truncI64()
+  }
+  BenchRes(best, chk)
+}
+
+fun emitRow(out: &mut Out, name: String, r: BenchRes) {
+  out.println("$name,${r.ns},${r.chk}")
+}
+
+fun main(io: Io) {
+  val (out, _, _, _, clock, _, _, _) = io
+  emitRow(out, "par_iter2_1m_x20", benchParIter2(clock))
+  emitRow(out, "par_compute_200k_x20", benchParCompute(clock))
+  emitRow(out, "par_frag16_500k_x20", benchParFrag16(clock))
+}

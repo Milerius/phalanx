@@ -94,7 +94,7 @@ def main():
         blood_env = os.environ.copy()
         blood_env["BLOOD_CPU"] = "native"
         run_cmd(
-            [blood, "build", "--opt", "3", "--lto", "thin", "-o", blood_bin],
+            [blood, "build", "phalanx.main", "--opt", "3", "--lto", "thin", "-o", blood_bin],
             cwd=os.path.join(ROOT, "ports", "blood"),
             env=blood_env,
         )

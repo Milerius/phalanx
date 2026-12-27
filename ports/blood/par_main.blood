@@ -1,0 +1,220 @@
+namespace phalanx.par
+
+// Multi-threaded Phalanx-Blood benchmark using native `std.tasks.PoolTasks`
+// and `std.tasks.par_for_chunks_mut` (zero unsafe code, zero raw pointers!).
+// Prints CSV: `bench_name,best_ns,checksum`.
+
+priv const REPS: u64 = 5
+
+@derive(Copy)
+priv struct BenchRes {
+    priv ns: u64
+    priv chk: i64
+}
+
+@overflow(wrap)
+@inline
+priv fn step_pos_chunk(mut ps: [phalanx.Pos], vs: [phalanx.Vel], base: u64) {
+    let n: u64 = ps.len()
+    for j in 0..n {
+        let p: phalanx.Pos = ps[j]
+        let v: phalanx.Vel = vs[base + j]
+        ps[j] = phalanx.Pos { x: p.x + v.vx, y: p.y + v.vy, z: p.z + v.vz, pad: p.pad }
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn step_hp_chunk64(mut hs: [phalanx.Health]) {
+    let n: u64 = hs.len()
+    for j in 0..n {
+        let h: phalanx.Health = hs[j]
+        let s: u32 = h.hp.to_u32()
+        for _k in 0..64u64 {
+            s = (s * 1664525u32 + 1013904223u32) ^ (s >> 13u32)
+        }
+        hs[j] = phalanx.Health { hp: (s & 0x00FF_FFFFu32).to_i32(), max_hp: h.max_hp }
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn step_hp_chunk16(mut hs: [phalanx.Health]) {
+    let n: u64 = hs.len()
+    for j in 0..n {
+        let h: phalanx.Health = hs[j]
+        let s: u32 = h.hp.to_u32()
+        for _k in 0..16u64 {
+            s = (s * 1664525u32 + 1013904223u32) ^ (s >> 13u32)
+        }
+        hs[j] = phalanx.Health { hp: (s & 0x00FF_FFFFu32).to_i32(), max_hp: h.max_hp }
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn step_table_pvh16_serial(mut t: phalanx.ArchetypeTable) {
+    if t.len == 0 { return }
+    let ps: [phalanx.Pos] = t.pos_col.view_of_mut()
+    let vs: [phalanx.Vel] = t.vel_col.view_of()
+    step_pos_chunk(mut ps, vs, 0)
+    let hs: [phalanx.Health] = t.health_col.view_of_mut()
+    step_hp_chunk16(mut hs)
+}
+
+priv fn par_step_table_pv(mut t: phalanx.ArchetypeTable, chunk_len: u64) needs { std.tasks.Tasks } {
+    let ps: [phalanx.Pos] = t.pos_col.view_of_mut()
+    let vs: [phalanx.Vel] = t.vel_col.view_of()
+    std.tasks.par_for_chunks_mut<phalanx.Pos>(mut ps, chunk_len) { ci, mut ch =>
+        step_pos_chunk(mut ch, vs, ci * chunk_len)
+    }
+}
+
+priv fn par_step_table_pvh64(mut t: phalanx.ArchetypeTable, chunk_len: u64) needs { std.tasks.Tasks } {
+    let ps: [phalanx.Pos] = t.pos_col.view_of_mut()
+    let vs: [phalanx.Vel] = t.vel_col.view_of()
+    std.tasks.par_for_chunks_mut<phalanx.Pos>(mut ps, chunk_len) { ci, mut ch =>
+        step_pos_chunk(mut ch, vs, ci * chunk_len)
+    }
+    let hs: [phalanx.Health] = t.health_col.view_of_mut()
+    std.tasks.par_for_chunks_mut<phalanx.Health>(mut hs, chunk_len) { _ci, mut ch =>
+        step_hp_chunk64(mut ch)
+    }
+}
+
+priv fn bench_par_iter2() -> BenchRes needs { std.tasks.Tasks } {
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _r in 0..REPS {
+        let w = phalanx.World.new()
+        let _s = w.spawn_batch2_pv(
+            1_000_000,
+            phalanx.Pos { x: 1.0f32, y: 2.0f32, z: 3.0f32, pad: 0.0f32 },
+            phalanx.Vel { vx: 0.25f32, vy: 0.5f32, vz: 0.75f32, pad: 0.0f32 },
+        )
+        let q = phalanx.QueryPlan.new(phalanx.mask_with_bit(phalanx.mask_single(phalanx.CID_POS), phalanx.CID_VEL), phalanx.mask_empty())
+        q.sync(w)
+        let tid: u64 = q.matches[0].to_u64()
+        let t0: u64 = std.perf.now_ns()
+        for _tick in 0..20u64 {
+            par_step_table_pv(mut w.tables[tid], 16384)
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best { best = dt }
+        let sum: f64 = 0.0
+        let ps: [phalanx.Pos] = w.tables[tid].pos_col.view_of()
+        for i in 0..ps.len() {
+            let p: phalanx.Pos = ps[i]
+            sum += p.x.to_f64() + p.y.to_f64() + p.z.to_f64()
+        }
+        chk = (sum * 4.0).to_i64()
+    }
+    BenchRes { ns: best, chk }
+}
+
+priv fn bench_par_compute() -> BenchRes needs { std.tasks.Tasks } {
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _r in 0..REPS {
+        let w = phalanx.World.new()
+        let _s = w.spawn_batch3_pvh(
+            200_000,
+            phalanx.Pos { x: 1.0f32, y: 2.0f32, z: 3.0f32, pad: 0.0f32 },
+            phalanx.Vel { vx: 0.25f32, vy: 0.5f32, vz: 0.75f32, pad: 0.0f32 },
+            phalanx.Health { hp: 100, max_hp: 100 },
+        )
+        let q = phalanx.QueryPlan.new(
+            phalanx.mask_with_bit(phalanx.mask_with_bit(phalanx.mask_single(phalanx.CID_POS), phalanx.CID_VEL), phalanx.CID_HEALTH),
+            phalanx.mask_empty(),
+        )
+        q.sync(w)
+        let tid: u64 = q.matches[0].to_u64()
+        let t0: u64 = std.perf.now_ns()
+        for _tick in 0..20u64 {
+            par_step_table_pvh64(mut w.tables[tid], 2048)
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best { best = dt }
+        let sum_hp: i64 = 0
+        let sum_pos: f64 = 0.0
+        let ps: [phalanx.Pos] = w.tables[tid].pos_col.view_of()
+        let hs: [phalanx.Health] = w.tables[tid].health_col.view_of()
+        for i in 0..ps.len() {
+            sum_hp += hs[i].hp.to_i64()
+            let p: phalanx.Pos = ps[i]
+            sum_pos += p.x.to_f64() + p.y.to_f64() + p.z.to_f64()
+        }
+        chk = sum_hp + (sum_pos * 4.0).to_i64()
+    }
+    BenchRes { ns: best, chk }
+}
+
+priv fn bench_par_frag16() -> BenchRes needs { std.tasks.Tasks } {
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _r in 0..REPS {
+        let w = phalanx.World.new()
+        let base_m = phalanx.mask_with_bit(phalanx.mask_with_bit(phalanx.mask_single(phalanx.CID_POS), phalanx.CID_VEL), phalanx.CID_HEALTH)
+        for combo in 0..16u64 {
+            let m = base_m
+            if (combo & 1) != 0 { m = phalanx.mask_with_bit(m, phalanx.CID_TAG0) }
+            if (combo & 2) != 0 { m = phalanx.mask_with_bit(m, phalanx.CID_TAG1) }
+            if (combo & 4) != 0 { m = phalanx.mask_with_bit(m, phalanx.CID_TAG2) }
+            if (combo & 8) != 0 { m = phalanx.mask_with_bit(m, phalanx.CID_TAG3) }
+            let tid: u32 = w.get_or_create_table(m)
+            let ti: u64 = tid.to_u64()
+            w.entities.reserve_fresh_slots(31_250, tid, 0, mut w.tables[ti].entities)
+            w.tables[ti].pos_col = Vec.filled<phalanx.Pos>(31_250, phalanx.Pos { x: 1.0f32, y: 2.0f32, z: 3.0f32, pad: 0.0f32 })
+            w.tables[ti].vel_col = Vec.filled<phalanx.Vel>(31_250, phalanx.Vel { vx: 0.25f32, vy: 0.5f32, vz: 0.75f32, pad: 0.0f32 })
+            w.tables[ti].health_col = Vec.filled<phalanx.Health>(31_250, phalanx.Health { hp: 100, max_hp: 100 })
+            w.tables[ti].len = 31_250
+        }
+        let q = phalanx.QueryPlan.new(base_m, phalanx.mask_empty())
+        q.sync(w)
+        // Dispatch all 16 fragmented archetype tables in parallel via par_for_chunks_mut on w.tables!
+        let t0: u64 = std.perf.now_ns()
+        for _tick in 0..20u64 {
+            let ts: [phalanx.ArchetypeTable] = w.tables.view_of_mut()
+            std.tasks.par_for_chunks_mut<phalanx.ArchetypeTable>(mut ts, 1) { _ci, mut tchunk =>
+                if tchunk.len() > 0 {
+                    step_table_pvh16_serial(mut tchunk[0])
+                }
+            }
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        if dt < best { best = dt }
+        let sum_hp: i64 = 0
+        let sum_pos: f64 = 0.0
+        for mi in 0..q.matches.len() {
+            let tid: u64 = q.matches[mi].to_u64()
+            let ps: [phalanx.Pos] = w.tables[tid].pos_col.view_of()
+            let hs: [phalanx.Health] = w.tables[tid].health_col.view_of()
+            for i in 0..ps.len() {
+                sum_hp += hs[i].hp.to_i64()
+                let p: phalanx.Pos = ps[i]
+                sum_pos += p.x.to_f64() + p.y.to_f64() + p.z.to_f64()
+            }
+        }
+        chk = sum_hp + (sum_pos * 4.0).to_i64()
+    }
+    BenchRes { ns: best, chk }
+}
+
+priv fn push_row(mut out: str, name: str, r: BenchRes) {
+    out.push(name)
+    out.push(",")
+    std.text.push_u64(mut out, r.ns)
+    out.push(",")
+    std.text.push_i64(mut out, r.chk)
+    out.push("\n")
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let out: str = ""
+        push_row(mut out, "par_iter2_1m_x20", bench_par_iter2())
+        push_row(mut out, "par_compute_200k_x20", bench_par_compute())
+        push_row(mut out, "par_frag16_500k_x20", bench_par_frag16())
+        std.sys.Stdio.write_out(out)?
+    }
+}

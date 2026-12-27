@@ -56,6 +56,10 @@ ratchets:
 bench:
 	python3 benchmarks/run_benchmarks.py
 
+# Multi-threaded / parallel benchmarks across all Phalanx ports + Flecs, EnTT, and bevy_ecs
+bench-par:
+	python3 benchmarks/run_par_benchmarks.py
+
 # Run native formal verification suites for all installed multi-language ports
 verify-ports:
 	@if command -v zig >/dev/null 2>&1; then \
