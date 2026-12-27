@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg" alt="License: MIT / Apache-2.0" />
   </a>
   <img src="https://img.shields.io/badge/language-Nimony%20(Nim%203)-f5c542.svg" alt="Language: Nimony (Nim 3)" />
-  <img src="https://img.shields.io/badge/WASM32-31.0%20KiB%20zero--toolchain-38bdf8.svg" alt="WASM32: 31.0 KiB" />
+  <img src="https://img.shields.io/badge/WASM32-30.4%20KiB%20zero--toolchain-38bdf8.svg" alt="WASM32: 30.4 KiB" />
   <img src="https://img.shields.io/badge/coverage-100%25%20functions-22c55e.svg" alt="Coverage: 100%" />
   <img src="https://img.shields.io/badge/proofs-Lean%204%20%2B%20TLA%2B%20%2B%20staticContracts-a855f7.svg" alt="Formally Verified" />
 </p>
@@ -31,7 +31,7 @@ Most ECS libraries force a trade-off between **archetype iteration speed** (Flec
 - **Metaprogramming Component DSL:** Nimony `concept` (`Component`) + `{.untyped.}` `defineComponent` templates bind types to static `ComponentId` constants at compile time with zero RTTI and zero runtime hashing.
 - **Best-of-Breed Communication:** Combines Bevy-style double-buffered 64B-aligned **`EventChannel[E]`** (with register-resident `EventWriter[E]` + multi-reader `EventCursor`) and EnTT/Flecs-style zero-allocation synchronous **`SignalBus[E]`**.
 - **Deterministic Conflict-Aware Scheduler:** 256-bit `ComponentMask` read/write hazard analysis packs disjoint systems across 4 stages (`PreUpdate`, `Update`, `PostUpdate`, `FixedUpdate`) into deterministic conflict-free waves.
-- **WASM32 First-Class (`31.0 KiB`):** Compiles straight to a standalone `.wasm` module with `nimony w` (no Emscripten, no `wasm-ld`, zero host imports, zero mutable globals).
+- **WASM32 First-Class (`30.4 KiB`):** Compiles straight to a standalone `.wasm` module with `nimony w` (no Emscripten, no `wasm-ld`, zero host imports, zero mutable globals).
 - **Formally Verified from Day 1:** `{.feature: "staticContracts".}` across every core module (zero `{.assume.}`), 8 machine-checked **Lean 4** theorems (0 `sorry`), **TLC-verified TLA+ protocol models** with automated break-the-fix counterexamples, a **50,000-op deterministic simulation oracle**, and **100.00% function coverage**.
 
 ---
@@ -44,13 +44,13 @@ Measured on Apple Silicon (ARM64) with `just bench` ([run_benchmarks.py](benchma
 
 | Benchmark | Phalanx-C (`clang -O3`) | Phalanx-Native (`nimony n`, no C) | EnTT v3.14.0 (`clang++ -O3`) | Flecs v4.0.4 (`clang -O3`) | `bevy_ecs` 0.15 (`cargo --release`) | Phalanx-C vs Best |
 |---|---:|---:|---:|---:|---:|---:|
-| `spawn_batch_100k` | **0.266 ms** | 0.936 ms | 1.610 ms | 1.408 ms | 1.338 ms | **5.03x FASTER** |
-| `iter2_100k_x50` | **2.805 ms** | 5.494 ms | 7.238 ms | 2.854 ms | 6.922 ms | **1.02x FASTER** |
-| `iter3_100k_x50` | **3.932 ms** | 8.032 ms | 6.407 ms | 3.977 ms | 9.214 ms | **1.01x FASTER** |
-| `iter_frag16_100k_x50` | **2.884 ms** | 5.793 ms | 10.085 ms | 2.893 ms | 7.774 ms | **1.00x FASTER** |
-| `churn_sparse_50k` | **0.351 ms** | 0.452 ms | 0.885 ms | 2.675 ms | 2.120 ms | **2.52x FASTER** |
-| `add_remove_table_20k` | 0.429 ms | 0.832 ms | **0.273 ms** | 1.352 ms | 2.012 ms | 3.15x faster than Flecs |
-| `events_100k_x10` | **0.642 ms** | 1.526 ms | 6.888 ms | 37.821 ms | 1.969 ms | **3.07x FASTER** |
+| `spawn_batch_100k` | **0.173 ms** | 0.397 ms | 1.587 ms | 0.941 ms | 1.208 ms | **5.44x FASTER** |
+| `iter2_100k_x50` | **2.843 ms** | 5.645 ms | 7.202 ms | 2.865 ms | 6.946 ms | **1.01x FASTER** |
+| `iter3_100k_x50` | 3.897 ms | 6.852 ms | 6.336 ms | **3.864 ms** | 9.104 ms | 0.99x (0.033 ms) |
+| `iter_frag16_100k_x50` | 2.911 ms | 5.457 ms | 10.044 ms | **2.883 ms** | 6.973 ms | 0.99x (0.028 ms) |
+| `churn_sparse_50k` | **0.183 ms** | 0.433 ms | 0.883 ms | 2.663 ms | 2.021 ms | **4.83x FASTER** |
+| `add_remove_table_20k` | 0.410 ms | 0.832 ms | **0.274 ms** | 1.363 ms | 1.997 ms | 3.32x faster than Flecs |
+| `events_100k_x10` | **0.640 ms** | 1.520 ms | 6.194 ms | 37.984 ms | 1.675 ms | **2.62x FASTER** |
 
 ### 1:1 Multi-Language Phalanx Ports (Same Dual-Storage Hybrid ECS + Native Formal Proofs)
 
@@ -58,19 +58,19 @@ To compare modern systems languages and compilers apples-to-apples on the exact 
 
 | Benchmark | Nimony-C | Nimony-Nat | C++26-Clang | C++26-FTLC | Zig 0.17 | Blood 0.0.25 | Clever-C | Clever-LLVM |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `spawn_batch_100k` | 0.276 ms | 1.015 ms | **0.154 ms** | 0.502 ms | 0.333 ms | 0.171 ms | 1.496 ms | 1.234 ms |
-| `iter2_100k_x50` | 2.781 ms | 5.465 ms | 2.809 ms | 4.353 ms | 3.850 ms | **2.680 ms** | 9.056 ms | 6.950 ms |
-| `iter3_100k_x50` | 3.866 ms | 6.898 ms | **3.784 ms** | 5.418 ms | 5.049 ms | 4.102 ms | 13.454 ms | 11.276 ms |
-| `iter_frag16_100k_x50` | 2.861 ms | 5.653 ms | 2.864 ms | 4.340 ms | 3.879 ms | **2.713 ms** | 7.206 ms | 7.041 ms |
-| `churn_sparse_50k` | 0.355 ms | 0.501 ms | 0.249 ms | 0.204 ms | **0.152 ms** | 0.276 ms | 0.416 ms | 0.532 ms |
-| `add_remove_table_20k` | 0.423 ms | 0.833 ms | **0.368 ms** | 0.394 ms | 0.414 ms | 0.433 ms | 1.273 ms | 1.190 ms |
-| `events_100k_x10` | 0.639 ms | 1.523 ms | 0.656 ms | 0.922 ms | 0.869 ms | **0.634 ms** | 1.158 ms | 2.618 ms |
+| `spawn_batch_100k` | 0.173 ms | 0.397 ms | **0.136 ms** | 0.522 ms | 0.297 ms | 0.171 ms | 1.396 ms | 1.227 ms |
+| `iter2_100k_x50` | 2.843 ms | 5.645 ms | 2.826 ms | 4.400 ms | 3.850 ms | **2.663 ms** | 9.037 ms | 6.982 ms |
+| `iter3_100k_x50` | 3.897 ms | 6.852 ms | **3.807 ms** | 5.461 ms | 5.058 ms | 4.113 ms | 13.466 ms | 11.313 ms |
+| `iter_frag16_100k_x50` | 2.911 ms | 5.457 ms | 2.884 ms | 4.406 ms | 3.887 ms | **2.703 ms** | 7.208 ms | 7.035 ms |
+| `churn_sparse_50k` | 0.183 ms | 0.433 ms | 0.252 ms | 0.206 ms | **0.151 ms** | 0.277 ms | 0.420 ms | 0.510 ms |
+| `add_remove_table_20k` | 0.410 ms | 0.832 ms | **0.358 ms** | 0.396 ms | 0.485 ms | 0.433 ms | 1.270 ms | 1.196 ms |
+| `events_100k_x10` | 0.640 ms | 1.520 ms | 0.652 ms | 0.928 ms | 0.873 ms | **0.636 ms** | 1.332 ms | 2.618 ms |
 
 Key takeaways:
-- **Blood 0.0.25** (`--opt 3 --lto thin`, `view_of_mut` hoisted slices, 100% BIR loop-proved bounds) takes **#1 overall** on `iter2_100k_x50` (`2.680 ms`), `iter_frag16_100k_x50` (`2.713 ms`), and `events_100k_x10` (`0.634 ms`), and hits `0.171 ms` on `spawn_batch_100k` with zero unsafe code, zero lifetimes, and `pkg/verify` exhaustive BFS model checking + break-the-fix mutation gates.
-- **Nimony-C** stays right at the top across all 7 benchmarks (`2.781 ms` `iter2`, `2.861 ms` `iter_frag16`, `0.639 ms` `events`), beating EnTT, Flecs, and `bevy_ecs` while shipping a **31.0 KiB** standalone WASM32 binary (`7.883 ms` on Node V8).
-- **Pure non-OOP C++26 (Clang++)** leads `spawn_batch_100k` (`0.154 ms`), `iter3_100k_x50` (`3.784 ms`), and archetype `add_remove_table_20k` (`0.368 ms`); **FTLC 0.4.27** (`a64-macos` experimental) beats Clang++ on `churn_sparse_50k` (`0.204 ms`) and beats EnTT and `bevy_ecs` on 6/7 benchmarks while enforcing C++26 P2900 `pre`/`post`/`contract_assert` contracts and `--diff-opt` (`-O0` vs `-O3`) equivalence.
-- **Zig 0.17.1** takes **#1 overall** on `churn_sparse_50k` (`0.152 ms`, 5.7x faster than EnTT and 20x faster than Flecs) with `comptime` proofs and Debug/ReleaseSafe verification.
+- **Nimony-C** hits `0.173 ms` on `spawn_batch_100k` (5.44x faster than Flecs, 7.0x faster than Bevy, 9.2x faster than EnTT), `0.183 ms` on `churn_sparse_50k` (4.83x faster than EnTT, 11.0x faster than Bevy, 14.5x faster than Flecs, faster than C++26-Clang, FTLC, and Blood), `0.410 ms` on `add_remove_table_20k`, and `0.640 ms` on `events_100k_x10`; **Nimony-Native (`nimony n`)** drops to `0.397 ms` on `spawn_batch_100k` and beats Rust `bevy_ecs` on 7/7 benchmarks without any C compiler or LLVM; **Phalanx-WASM32** (`31,118 B` = **30.4 KiB**) runs `iter2_100k_x50` in **6.898 ms** in Node V8 (faster than native Rust `bevy_ecs` and native C++20 EnTT!).
+- **Blood 0.0.25** (`--opt 3 --lto thin`, `view_of_mut` hoisted slices, 100% BIR loop-proved bounds) takes **#1 overall** on `iter2_100k_x50` (`2.663 ms`), `iter_frag16_100k_x50` (`2.703 ms`), and `events_100k_x10` (`0.636 ms`), and `0.171 ms` on `spawn_batch_100k` with zero unsafe code, zero lifetimes, and `pkg/verify` exhaustive BFS model checking + break-the-fix mutation gates.
+- **Pure non-OOP C++26 (Clang++)** leads `spawn_batch_100k` (`0.136 ms`), `iter3_100k_x50` (`3.807 ms`), and archetype `add_remove_table_20k` (`0.358 ms`); **FTLC 0.4.27** (`a64-macos` experimental) beats Clang++ on `churn_sparse_50k` (`0.206 ms`) and enforces C++26 P2900 `pre`/`post`/`contract_assert` contracts + `--diff-opt` (`-O0` vs `-O3`).
+- **Zig 0.17.1** takes **#1 overall** on `churn_sparse_50k` (`0.151 ms`, 5.8x faster than EnTT and 17.6x faster than Flecs) with `comptime` proofs and Debug/ReleaseSafe verification.
 - **CleverLang 0.4.3** proves **49/49 formal laws** (`clever prove`: 17 LRAT-checked BV/Data kernel laws + 32 Lean 4 proofs) and passes **119/119** `clever test` laws while beating `bevy_ecs` on spawn, sparse churn, table add/remove, and events.
 
 ---

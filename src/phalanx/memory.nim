@@ -13,22 +13,23 @@ import ./intrinsics
 const
   HeaderBytes = sizeof(uint)
   MaxSkewLines = 8
-  AlignPadBytes = CacheLineBytes + HeaderBytes
+  SkewStrideBytes = CacheLineBytes * 2
+  AlignPadBytes = SkewStrideBytes + HeaderBytes
 
 proc allocAligned64*(byteCount: int; skewLines: int = 0): nil pointer {.inline,
     requires: byteCount >= 0 and skewLines >= 0.} =
   ## Allocates at least `byteCount` bytes aligned to `CacheLineBytes` (64B) with
-  ## an optional cache-color offset (`skewLines` in 0..7 cache lines) to prevent
-  ## 4K/16K L1D cache-set aliasing across parallel SoA columns.
-  ## Returns `nil` when `byteCount == 0`.
+  ## an optional 128B cache-color offset (`skewLines` in 0..7) so adjacent large
+  ## power-of-two SoA columns never alias the same L1D cache set on x86 (64B) or
+  ## Apple Silicon (128B). Returns `nil` when `byteCount == 0`.
   if byteCount == 0:
     return nil
-  let skew = (skewLines and (MaxSkewLines - 1)) * CacheLineBytes
+  let skew = (skewLines and (MaxSkewLines - 1)) * SkewStrideBytes
   let total = byteCount + AlignPadBytes + skew
   let raw = alloc(total)
   let rawAddr = cast[uint](raw)
   let minAligned = rawAddr + uint(HeaderBytes)
-  let alignedAddr = ((minAligned + uint(CacheLineMask)) and (not uint(CacheLineMask))) + uint(skew)
+  let alignedAddr = ((minAligned + uint(SkewStrideBytes - 1)) and (not uint(SkewStrideBytes - 1))) + uint(skew)
   let headerSlot = cast[ptr uint](alignedAddr - uint(HeaderBytes))
   headerSlot[] = rawAddr
   result = cast[pointer](alignedAddr)
@@ -140,6 +141,8 @@ proc reserve*[T](b: var AlignedBuf[T]; needed: int) {.noinline, requires: needed
 
 proc push*[T](b: var AlignedBuf[T]; val: T) {.inline.} =
   let n = b.len
+  if n < 0 or n >= high(int):
+    return
   if unlikely(n >= b.cap):
     b.reserve(n + 1)
   if b.data != nil:

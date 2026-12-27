@@ -7,6 +7,9 @@
 
 {.feature: "staticContracts".}
 
+import ./intrinsics
+import ./memory
+
 const
   InvalidSlot* = 0xFFFF_FFFF'u32
   InvalidTable* = 0xFFFF_FFFF'u32
@@ -49,14 +52,14 @@ func nextGeneration*(g: uint32): uint32 {.inline, ensures: result != 0'u32.} =
 
 type
   EntityDir* = object
-    records*: seq[EntityRecord]
+    records*: AlignedBuf[EntityRecord]
     freeHead*: uint32
     freeCount*: int
     aliveCount*: int
 
 func initEntityDir*(): EntityDir =
   result = EntityDir(
-    records: @[],
+    records: initAlignedBuf[EntityRecord](),
     freeHead: InvalidSlot,
     freeCount: 0,
     aliveCount: 0
@@ -72,18 +75,18 @@ func isAlive*(d: EntityDir; e: EntityId): bool {.inline.} =
   if g == 0'u32:
     return false
   let s = int(e.slot())
-  if s < 0 or s >= d.records.len:
+  if s < 0 or s >= d.records.len or d.records.data == nil:
     return false
-  let rec = d.records[s]
+  let rec = d.records.data[s]
   result = rec.gen == g and rec.tableId != InvalidTable
 
-func allocEntity*(d: var EntityDir; tableId, row: uint32): EntityId {.inline.} =
+proc allocEntity*(d: var EntityDir; tableId, row: uint32): EntityId {.inline.} =
   ## O(1) entity allocation reusing the intrusive freelist when non-empty.
   if d.freeHead != InvalidSlot:
     let s = int(d.freeHead)
-    if s >= 0 and s < d.records.len:
-      let oldRec = d.records[s]
-      d.records[s] = EntityRecord(
+    if s >= 0 and s < d.records.len and d.records.data != nil:
+      let oldRec = d.records.data[s]
+      d.records.data[s] = EntityRecord(
         tableId: tableId,
         row: row,
         gen: oldRec.gen,
@@ -95,7 +98,7 @@ func allocEntity*(d: var EntityDir; tableId, row: uint32): EntityId {.inline.} =
       return makeEntity(uint32(s), oldRec.gen)
 
   let s = uint32(d.records.len)
-  d.records.add(EntityRecord(
+  d.records.push(EntityRecord(
     tableId: tableId,
     row: row,
     gen: 1'u32,
@@ -108,15 +111,15 @@ proc reserveFreshSlots*(d: var EntityDir; count: int; tableId: uint32;
                         startRow: uint32; outIds: ptr UncheckedArray[EntityId]) {.
     requires: count >= 0.} =
   ## Fast batch allocation used by `spawnBatch`: reuses freelist entries first,
-  ## then bulk-appends remaining slots in a single resize.
+  ## then bulk-appends remaining slots in a single uninitialized 64B-aligned resize.
   var written = 0
   while written < count and d.freeHead != InvalidSlot:
     {.invariant: written >= 0 and written <= count.}
     let s = int(d.freeHead)
-    if s < 0 or s >= d.records.len:
+    if s < 0 or s >= d.records.len or d.records.data == nil:
       break
-    let oldRec = d.records[s]
-    d.records[s] = EntityRecord(
+    let oldRec = d.records.data[s]
+    d.records.data[s] = EntityRecord(
       tableId: tableId,
       row: startRow + uint32(written),
       gen: oldRec.gen,
@@ -130,35 +133,37 @@ proc reserveFreshSlots*(d: var EntityDir; count: int; tableId: uint32;
   let rem = count - written
   if rem > 0:
     let base = d.records.len
-    if base <= high(int) - rem:
+    if base >= 0 and base <= high(int) - rem:
       let newLen = base + rem
       if newLen >= 0:
-        d.records.setLen(newLen)
-        for k in 0 ..< rem:
-          let idx = base + k
-          if idx >= 0 and idx < d.records.len:
-            d.records[idx] = EntityRecord(
+        d.records.reserve(newLen)
+        let recs = d.records.data
+        if recs != nil:
+          for k in 0 ..< rem:
+            let idx = base + k
+            recs[idx] = EntityRecord(
               tableId: tableId,
               row: startRow + uint32(written + k),
               gen: 1'u32,
               nextFree: InvalidSlot
             )
             outIds[written + k] = makeEntity(uint32(idx), 1'u32)
+          d.records.len = newLen
   d.aliveCount = d.aliveCount + count
 
-func freeEntity*(d: var EntityDir; e: EntityId): bool {.inline.} =
+proc freeEntity*(d: var EntityDir; e: EntityId): bool {.inline.} =
   ## O(1) entity destruction: bumps generation (skipping 0) and pushes slot
   ## onto the intrusive freelist. Returns false if `e` was already dead.
   let g = e.gen()
   if g == 0'u32:
     return false
   let s = int(e.slot())
-  if s < 0 or s >= d.records.len:
+  if s < 0 or s >= d.records.len or d.records.data == nil:
     return false
-  let oldRec = d.records[s]
+  let oldRec = d.records.data[s]
   if oldRec.gen != g or oldRec.tableId == InvalidTable:
     return false
-  d.records[s] = EntityRecord(
+  d.records.data[s] = EntityRecord(
     tableId: InvalidTable,
     row: 0'u32,
     gen: nextGeneration(g),
@@ -171,24 +176,24 @@ func freeEntity*(d: var EntityDir; e: EntityId): bool {.inline.} =
 
 proc setLocation*(d: var EntityDir; e: EntityId; tableId, row: uint32) {.inline.} =
   let s = int(e.slot())
-  if s >= 0 and s < d.records.len:
-    let rec = addr d.records[s]
+  if s >= 0 and s < d.records.len and d.records.data != nil:
+    let rec = addr d.records.data[s]
     rec[].tableId = tableId
     rec[].row = row
 
 proc setRowOnly*(d: var EntityDir; e: EntityId; row: uint32) {.inline.} =
   let s = int(e.slot())
-  if s >= 0 and s < d.records.len:
-    d.records[s].row = row
+  if s >= 0 and s < d.records.len and d.records.data != nil:
+    d.records.data[s].row = row
 
 func getLocation*(d: EntityDir; e: EntityId; outTid, outRow: var uint32): bool {.inline.} =
   let g = e.gen()
   if g == 0'u32:
     return false
   let s = int(e.slot())
-  if s < 0 or s >= d.records.len:
+  if s < 0 or s >= d.records.len or d.records.data == nil:
     return false
-  let rec = addr d.records[s]
+  let rec = addr d.records.data[s]
   if rec[].gen != g or rec[].tableId == InvalidTable:
     return false
   outTid = rec[].tableId
@@ -200,9 +205,9 @@ func getRecord*(d: EntityDir; e: EntityId; outRec: var EntityRecord): bool {.inl
   if g == 0'u32:
     return false
   let s = int(e.slot())
-  if s < 0 or s >= d.records.len:
+  if s < 0 or s >= d.records.len or d.records.data == nil:
     return false
-  let rec = d.records[s]
+  let rec = d.records.data[s]
   if rec.gen != g or rec.tableId == InvalidTable:
     return false
   outRec = rec

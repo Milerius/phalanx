@@ -75,7 +75,7 @@ func initArchetypeTable*(id: uint32; mask: ComponentMask;
     result.columns.add(Column(
       compId: cid,
       elemSize: sz,
-      buf: initAlignedRawBuf(sz)
+      buf: initAlignedRawBuf(sz, colIdx)
     ))
 
 func buildMovePlan*(src, dst: ArchetypeTable; dstTid: int32;

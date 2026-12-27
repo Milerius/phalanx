@@ -48,10 +48,14 @@ func initSparsePool*[T](): SparsePool[T] =
 
 proc allocEmptyPage(): ptr SparsePage {.noinline.} =
   let raw = alloc(sizeof(SparsePage))
-  let page = cast[ptr SparsePage](raw)
-  for i in 0 ..< SparsePageSize:
-    page[].rows[i] = EmptyDenseRow
-  result = page
+  let words = cast[ptr UncheckedArray[uint64]](raw)
+  for i in 0 ..< (SparsePageSize shr 1):
+    words[i] = 0xFFFF_FFFF_FFFF_FFFF'u64
+  result = cast[ptr SparsePage](raw)
+
+proc growDense[T](p: var SparsePool[T]; needed: int) {.noinline, requires: needed >= 0.} =
+  p.denseEntities.reserve(needed)
+  p.denseValues.reserve(needed)
 
 proc ensurePage[T](p: var SparsePool[T]; pageIdx: int) {.noinline, requires: pageIdx >= 0.} =
   if pageIdx >= p.pages.len:
@@ -84,7 +88,7 @@ proc upsert*[T](p: var SparsePool[T]; e: EntityId; val: T): bool {.inline.} =
   if s < 0: return false
   let pageIdx = s shr SparsePageShift
   let pageOff = s and SparsePageMask
-  if pageIdx >= p.pages.len or p.pages[pageIdx].page == nil:
+  if unlikely(pageIdx >= p.pages.len or p.pages[pageIdx].page == nil):
     p.ensurePage(pageIdx)
   if pageIdx >= p.pages.len: return false
   let pg = p.pages[pageIdx].page
@@ -92,14 +96,21 @@ proc upsert*[T](p: var SparsePool[T]; e: EntityId; val: T): bool {.inline.} =
   let existing = pg[].rows[pageOff]
   if existing != EmptyDenseRow:
     let r = int(existing)
-    if r >= 0 and r < p.denseEntities.len and p.denseValues.data != nil:
+    if r >= 0 and r < p.denseEntities.len and
+       p.denseEntities.data != nil and p.denseValues.data != nil:
       p.denseEntities.data[r] = e
       p.denseValues.data[r] = val
       return false
   let row = p.denseEntities.len
-  p.denseEntities.push(e)
-  p.denseValues.push(val)
-  pg[].rows[pageOff] = uint32(row)
+  if unlikely(row >= p.denseEntities.cap or row >= p.denseValues.cap):
+    if row >= 0 and row < high(int):
+      p.growDense(row + 1)
+  if p.denseEntities.data != nil and p.denseValues.data != nil:
+    p.denseEntities.data[row] = e
+    p.denseValues.data[row] = val
+    p.denseEntities.len = row + 1
+    p.denseValues.len = row + 1
+    pg[].rows[pageOff] = uint32(row)
   result = true
 
 proc remove*[T](p: var SparsePool[T]; e: EntityId): bool {.inline.} =
